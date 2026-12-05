@@ -223,18 +223,28 @@ class TestExecutor(unittest.TestCase):
         with self.assertRaises(SystemExit):
             executor.get_execution_mode()
     
+    @patch('lib.executor.subprocess.run')
     @patch('lib.executor.os.path.exists')
     @patch('lib.executor.os.stat')
     @patch('lib.executor.logger')
-    def test_get_sudo_path(self, mock_logger, mock_stat, mock_exists):
+    def test_get_sudo_path(self, mock_logger, mock_stat, mock_exists, mock_subprocess_run):
         """Test getting sudo path in setuid mode"""
         # Initialize in setuid mode
         mock_exists.return_value = True
         mock_stat_result = MagicMock()
         mock_stat_result.st_mode = 0o104755
+        mock_stat_result.st_uid = 1000
         mock_stat.return_value = mock_stat_result
-        
-        executor.initialize_executor()
+        mock_run_result = MagicMock()
+        mock_run_result.returncode = 0
+        mock_run_result.stdout = 'cadtools\n'
+        mock_subprocess_run.return_value = mock_run_result
+
+        with patch('lib.executor.pwd.getpwuid') as mock_getpwuid:
+            mock_user = MagicMock()
+            mock_user.pw_name = 'cadtools'
+            mock_getpwuid.return_value = mock_user
+            executor.initialize_executor()
         
         sudo_path = executor.get_sudo_path()
         self.assertIsNotNone(sudo_path)

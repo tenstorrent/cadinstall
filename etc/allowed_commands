@@ -4,10 +4,16 @@
 /usr/bin/mkdir
 /usr/bin/chmod
 /usr/bin/chown
+/usr/bin/chgrp
 /usr/bin/find
 /usr/bin/ln
 /usr/bin/rm
 /usr/bin/ssh
 /usr/bin/df
 /usr/bin/ls
+/usr/bin/readlink
+/usr/bin/stat
+/bin/cat
+/bin/readlink
+/bin/stat
 /bin/test

@@ -30,6 +30,40 @@ There is currently only one subcommand supported - install. Run the subcommand w
 python cadinstall.py install --help
 ```
 
+## Modulefiles
+
+`install` gives the version it publishes a modulefile:
+
+- `--modulefile PATH` installs PATH as `<version>` for this release and leaves
+  the tool's template untouched. Later installations of the same tool inherit
+  it, so a version can carry its own environment without replacing the default
+  everyone else uses.
+- Without `--modulefile` the version modulefile is a hard link to the modulefile
+  of the most recently installed version of the tool. A tool that has no other
+  version yet links to its template, preferring `.commonModuleFile` over
+  `commonModuleFile`, and a tool with no template at all gets a generated
+  `.commonModuleFile`.
+
+Hard links mean deleting one version's modulefile cannot change or break another
+version's. A first install of a brand-new tool also creates the vendor/tool and
+modulefile directories with the release mode (`2755`) and ownership, so no
+privileged bootstrap step is needed.
+
+## Deleting a release
+
+`delete` removes the version directory and its modulefile, and refuses to leave a
+broken symlink behind: if `latest`, `stable`, `current` or any other symlink in
+the tool directory still points at the version, it names the links and asks for
+them to be re-pointed with `addlink` first. Pass `--remove-links` to delete them
+with the version; deleting the last installed version always removes them.
+`--yes` skips the interactive `DELETE` confirmation for automated use.
+
+## Publishing metadata
+
+`attach` copies post-install metadata files (`metadata.json`, `install.log.zst`,
+`manifest.jsonl.zst`, `signature.json`) into `<release>/.ttconjurer/`. It never
+changes anything else in the release.
+
 ## No-Setuid Mode (Listener Daemon)
 
 For environments where setuid functionality is disabled or unavailable (such as inside containers), cadinstall supports a listener daemon mode. The listener runs as a privileged user and executes commands on behalf of cadinstall.

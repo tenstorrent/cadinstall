@@ -12,19 +12,37 @@ from lib.executor import get_execution_mode, get_sudo_path, send_command_to_list
 
 logger = logging.getLogger('cadinstall')
 
-def run_command(command, pretend=False):
-    allowed_commands_file = os.path.realpath(os.path.dirname(os.path.realpath(__file__)) + '/../etc/allowed_commands')
+# Files a release may carry in its provenance directory. attach refuses
+# anything else, and never touches .cadinstall.metadata or the release tree.
+ATTACH_ALLOWED_FILES = (
+    "metadata.json",
+    "install.log.zst",
+    "manifest.jsonl.zst",
+    "signature.json",
+)
+ATTACH_DIR_NAME = ".ttconjurer"
 
+
+def _allowed_commands():
+    """The allow list shared by the setuid helper, the listener and this process."""
+    path = os.path.realpath(os.path.dirname(os.path.realpath(__file__)) + '/../etc/allowed_commands')
+    commands = []
+    with open(path, 'r') as handle:
+        for line in handle:
+            entry = line.rstrip()
+            if not entry or entry.startswith('#'):
+                continue
+            commands.append(entry)
+    return commands
+
+def run_command(command, pretend=False):
     pretend = lib.my_globals.get_pretend()
 
     # Get the execution mode
     execution_mode = get_execution_mode()
-    
+
     # Build an array with every line from the allowed_commands file
-    allowed_commands = []
-    with open(allowed_commands_file, 'r') as f:
-        for line in f:
-            allowed_commands.append(line.rstrip())
+    allowed_commands = _allowed_commands()
 
     # If using listener mode, send the command directly to the listener
     if execution_mode == 'listener':
@@ -130,18 +148,13 @@ def run_command_with_output(command, pretend=False, log_stderr=True, log_stdout=
         log_stdout: If True, log stdout output as info (default True)
         force_run: If True, run the command even in pretend mode (for read-only operations)
     """
-    allowed_commands_file = os.path.realpath(os.path.dirname(os.path.realpath(__file__)) + '/../etc/allowed_commands')
-
     pretend = lib.my_globals.get_pretend() and not force_run
 
     # Get the execution mode
     execution_mode = get_execution_mode()
-    
+
     # Build an array with every line from the allowed_commands file
-    allowed_commands = []
-    with open(allowed_commands_file, 'r') as f:
-        for line in f:
-            allowed_commands.append(line.rstrip())
+    allowed_commands = _allowed_commands()
 
     # If using listener mode, send the command directly to the listener
     if execution_mode == 'listener':
@@ -230,6 +243,53 @@ def check_src(src):
         sys.exit(1)
 
     return(0)
+
+
+def check_modulefile(modulefile):
+    """
+    Precheck a --modulefile path before anything is copied.
+
+    The file is read by this process and copied by rsync, so it only has to be
+    a readable, non-empty regular file here. A bad path must fail before the
+    release directory is created, otherwise the install would be left half
+    done just because its modulefile was wrong.
+    """
+    if os.path.islink(modulefile):
+        logger.error("--modulefile must be a regular file, not a symlink: %s" % modulefile)
+        return 1
+    if not os.path.isfile(modulefile):
+        logger.error("--modulefile does not exist or is not a regular file: %s" % modulefile)
+        return 1
+    try:
+        with open(modulefile, 'rb') as handle:
+            if not handle.read(1):
+                logger.error("--modulefile is empty: %s" % modulefile)
+                return 1
+    except OSError as exc:
+        logger.error("Cannot read --modulefile %s: %s" % (modulefile, exc.strerror))
+        return 1
+    return 0
+
+
+def check_attach_source(src):
+    """Precheck an attach source directory before anything is copied."""
+    if not os.path.isdir(src):
+        logger.error("attach --src is not a directory: %s" % src)
+        return 1
+    names = sorted(os.listdir(src))
+    if not names:
+        logger.error("attach --src is empty: %s" % src)
+        return 1
+    for name in names:
+        path = os.path.join(src, name)
+        if name not in ATTACH_ALLOWED_FILES:
+            logger.error("attach --src contains %s; allowed files are %s"
+                         % (name, ', '.join(ATTACH_ALLOWED_FILES)))
+            return 1
+        if os.path.islink(path) or not os.path.isfile(path):
+            logger.error("attach --src entry is not a regular file: %s" % path)
+            return 1
+    return 0
     
 
 def check_dest(dest, host=None):
