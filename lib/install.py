@@ -455,20 +455,24 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None,
     # run outside this process's mount namespace (listener mode). Honor TMPDIR so
     # a sandboxed caller with a private /tmp can point it at storage both can see.
     #
-    # The staging tree only has to be traversable by cadtools, which is told the
-    # exact path it reads, so the directories are 0711 (traverse, not list) and
-    # the metadata file is 0644 (readable, not executable). The file is created
-    # at that mode rather than widened after writing.
+    # The staging tree is written by this process and read only by the copy that
+    # follows, so it stays owner-only apart from what the listener has to reach:
+    # the metadata file is 0600 and its directory only has to be traversable by
+    # cadtools, which is told the exact path it reads.
     stage = tempfile.mkdtemp(prefix="%s.%s.%d." % (metadata, user, pid), dir=tempfile.gettempdir())
     try:
-        os.chmod(stage, 0o711)
         stage_version = os.path.join(stage, os.path.basename(dest.rstrip("/")))
-        os.mkdir(stage_version, 0o711)
+        os.mkdir(stage_version)
         tmp_metadata = os.path.join(stage_version, metadata)
-        fd = os.open(tmp_metadata, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        fd = os.open(tmp_metadata, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as f:
             for line in _build_metadata_lines(user, started_on, completed_on, comment=comment):
                 f.write(line)
+        # The copy runs as cadtools, which has to traverse the staging tree and
+        # read the file; nothing needs to list the directory.
+        os.chmod(stage, 0o711)
+        os.chmod(stage_version, 0o711)
+        os.chmod(tmp_metadata, 0o644)
 
         if completed_on is None:
             # rsync will not create missing parents, so make sure the tool
@@ -1144,14 +1148,10 @@ def _write_default_modulefile_template(dest_host, module_dir, vendor, tool, grou
     Create <module_dir>/.commonModuleFile for a tool that has no template yet.
 
     The template is staged in TMPDIR because rsync copies it as cadtools. It is
-    created at its final mode rather than widened afterwards, so there is no
-    moment when a half-written or more permissive file exists:
-
-      * the staging directory is 0711: cadtools can traverse to the file it is
-        told to read, but cannot list the directory;
-      * the template is 0644, because a modulefile has to be readable by every
-        user who loads it. It is written with O_EXCL so an existing file is
-        never adopted.
+    created owner-only and widened to its final mode after it is complete, so a
+    reader never sees a half-written file. 0644 is deliberate: a modulefile has
+    to be readable by every user that loads it. It is written with O_EXCL so an
+    existing file is never adopted.
     """
     template = os.path.join(module_dir, MODULEFILE_DEFAULT_NAME)
     logger.info("No modulefile template for %s/%s; creating %s on %s"
@@ -1160,11 +1160,13 @@ def _write_default_modulefile_template(dest_host, module_dir, vendor, tool, grou
     stage = tempfile.mkdtemp(prefix=".cadinstall.modulefile.%s.%d." % (getpass.getuser(), os.getpid()),
                              dir=tempfile.gettempdir())
     try:
-        os.chmod(stage, 0o711)
         local = os.path.join(stage, MODULEFILE_DEFAULT_NAME)
-        fd = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        fd = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as handle:
             handle.write(default_modulefile_text(vendor, tool))
+        # cadtools traverses the directory to the one file it is told to read.
+        os.chmod(stage, 0o711)
+        os.chmod(local, 0o644)
         return _copy_file(dest_host, local, template, group)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

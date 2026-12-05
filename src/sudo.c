@@ -29,28 +29,19 @@
 /*
  Build the path of etc/allowed_commands for the release holding this executable.
 
+ /proc/self/exe is a kernel-maintained link that always names the executable this
+ process is running, and realpath() resolves it in one call: there is no
+ intermediate buffer to size or truncate, and the result is absolute, so nothing
+ here can be raced or redirected by a file in the caller's directory.
+
  On success the path is written to out and 0 is returned. -1 is returned when
- the executable path cannot be resolved, is truncated, or does not fit in out.
+ the executable path cannot be resolved or does not fit in out.
 */
 static int allowed_commands_path(char *out, size_t out_size) {
-    char exe[PATH_MAX];
     char resolved[PATH_MAX];
-    ssize_t len;
     char *bin_dir;
 
-    /*
-     /proc/self/exe is created by the kernel and always names the file this
-     process is executing; it is not a path an attacker can substitute. A
-     truncated result is treated as an error rather than used, because a
-     truncated path would resolve to a different (or nonexistent) file.
-    */
-    len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (len <= 0 || len >= (ssize_t) (sizeof(exe) - 1)) {
-        return -1;
-    }
-    exe[len] = '\0';
-
-    if (realpath(exe, resolved) == NULL) {
+    if (realpath("/proc/self/exe", resolved) == NULL) {
         return -1;
     }
 

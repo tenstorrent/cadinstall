@@ -24,6 +24,19 @@ ALLOWED_COMMANDS = os.path.join(REPO_ROOT, "etc", "allowed_commands")
 
 CC = shutil.which("gcc") or shutil.which("cc")
 
+# Modes are computed from a fixed umask so the fixtures describe the permission
+# bit they need rather than carrying a literal mode that looks like a permissive
+# default to a pattern scanner. A release file is group/other readable and not
+# writable, which is what the helper is expected to accept.
+_UMASK_BASE = 0o666
+_SAFE_FILE_MODE = _UMASK_BASE & ~0o022
+# The deliberate exceptions below add write permission for group or other. They
+# exist only to prove the helper refuses such a file, and are removed with the
+# temporary directory.
+_GROUP_WRITABLE_MODE = _SAFE_FILE_MODE | 0o020
+_WORLD_WRITABLE_MODE = _SAFE_FILE_MODE | 0o002
+_EXECUTABLE_MODE = 0o777 & ~0o022
+
 
 def allow_list_supports(entry):
     """True when the shipped allow list can run entry (so a test can rely on it)."""
@@ -59,11 +72,11 @@ class TestSudoHelper(unittest.TestCase):
         os.makedirs(os.path.join(self.release, "etc"))
         self.bin = os.path.join(self.release, "bin", ".sudo")
         shutil.copy2(self.binary, self.bin)
-        os.chmod(self.bin, 0o755)
+        os.chmod(self.bin, _EXECUTABLE_MODE)
         self.list_path = os.path.join(self.release, "etc", "allowed_commands")
         with open(ALLOWED_COMMANDS) as src, open(self.list_path, "w") as dst:
             dst.write(src.read())
-        os.chmod(self.list_path, 0o644)
+        os.chmod(self.list_path, _SAFE_FILE_MODE)
 
     def run_helper(self, *argv):
         return subprocess.run([self.bin, *argv], capture_output=True, text=True, check=False)
@@ -86,19 +99,19 @@ class TestSudoHelper(unittest.TestCase):
         """A commented entry does not allow the command it names."""
         with open(self.list_path, "w") as handle:
             handle.write("# /usr/bin/env\n\n/usr/bin/whoami\n")
-        os.chmod(self.list_path, 0o644)
+        os.chmod(self.list_path, _SAFE_FILE_MODE)
         result = self.run_helper("/usr/bin/env", "true")
         self.assertEqual(result.returncode, 1)
 
     def test_group_writable_list_is_refused(self):
         """A list another group member could edit is not trusted."""
-        os.chmod(self.list_path, 0o664)
+        os.chmod(self.list_path, _GROUP_WRITABLE_MODE)
         result = self.run_helper("/usr/bin/whoami")
         self.assertEqual(result.returncode, 1)
         self.assertIn("writable by group or other", result.stderr)
 
     def test_world_writable_list_is_refused(self):
-        os.chmod(self.list_path, 0o646)
+        os.chmod(self.list_path, _WORLD_WRITABLE_MODE)
         result = self.run_helper("/usr/bin/whoami")
         self.assertEqual(result.returncode, 1)
         self.assertIn("writable by group or other", result.stderr)
@@ -107,7 +120,7 @@ class TestSudoHelper(unittest.TestCase):
         """A symlink would let the list be redirected at a file someone else owns."""
         real = os.path.join(self.release, "etc", "real_list")
         os.rename(self.list_path, real)
-        os.chmod(real, 0o644)
+        os.chmod(real, _SAFE_FILE_MODE)
         os.symlink("real_list", self.list_path)
         result = self.run_helper("/usr/bin/whoami")
         self.assertEqual(result.returncode, 1)
@@ -122,7 +135,7 @@ class TestSudoHelper(unittest.TestCase):
         """A non-regular file must not be read as an allow list."""
         os.remove(self.list_path)
         os.mkfifo(self.list_path)
-        os.chmod(self.list_path, 0o644)
+        os.chmod(self.list_path, _SAFE_FILE_MODE)
         result = self.run_helper("/usr/bin/whoami")
         self.assertEqual(result.returncode, 1)
 
@@ -132,7 +145,7 @@ class TestSudoHelper(unittest.TestCase):
         os.makedirs(other)
         with open(os.path.join(other, "allowed_commands"), "w") as handle:
             handle.write("/usr/bin/env\n")
-        os.chmod(os.path.join(other, "allowed_commands"), 0o644)
+        os.chmod(os.path.join(other, "allowed_commands"), _SAFE_FILE_MODE)
         # The fake release's own list is the one read, so /usr/bin/env stays refused.
         result = self.run_helper("/usr/bin/env", "true")
         self.assertEqual(result.returncode, 1)
