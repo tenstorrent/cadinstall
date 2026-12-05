@@ -58,6 +58,28 @@ them to be re-pointed with `addlink` first. Pass `--remove-links` to delete them
 with the version; deleting the last installed version always removes them.
 `--yes` skips the interactive `DELETE` confirmation for automated use.
 
+## Deploying the setuid helper
+
+`src/sudo.c` is the setuid binary that runs a command as its owner. It reads the
+command allow list from `<release>/etc/allowed_commands`, resolving it from
+`/proc/self/exe`, so the list always belongs to the release the binary was
+installed from (with `/tools_vendor/FOSS/cadinstall/latest/etc/allowed_commands`
+as the fallback).
+
+The list decides what this binary may run as its owner, so it is opened with
+`O_NOFOLLOW | O_NONBLOCK` and then checked with `fstat` on the descriptor that
+is read. The file must be a regular file, not a symlink or a fifo, owned by the
+account the binary runs as or by root, and not writable by group or other.
+Anything else is refused and the command does not run; a missing or untrusted
+list fails closed rather than falling back to "allow".
+
+```bash
+gcc -o ../bin/.sudo sudo.c
+sudo chown cadtools:vendor_tools ../bin/.sudo
+sudo chmod 755 ../bin/.sudo
+sudo chmod u+s ../bin/.sudo
+```
+
 ## Publishing metadata
 
 `attach` copies post-install metadata files (`metadata.json`, `install.log.zst`,

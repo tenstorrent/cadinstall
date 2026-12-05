@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <libgen.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define MAX_COMMAND_LENGTH 4096
 #define MAX_OUTPUT_LENGTH 4096
@@ -28,15 +30,22 @@
  Build the path of etc/allowed_commands for the release holding this executable.
 
  On success the path is written to out and 0 is returned. -1 is returned when
- the executable path cannot be resolved or does not fit in out.
+ the executable path cannot be resolved, is truncated, or does not fit in out.
 */
 static int allowed_commands_path(char *out, size_t out_size) {
     char exe[PATH_MAX];
     char resolved[PATH_MAX];
     ssize_t len;
+    char *bin_dir;
 
+    /*
+     /proc/self/exe is created by the kernel and always names the file this
+     process is executing; it is not a path an attacker can substitute. A
+     truncated result is treated as an error rather than used, because a
+     truncated path would resolve to a different (or nonexistent) file.
+    */
     len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (len <= 0) {
+    if (len <= 0 || len >= (ssize_t) (sizeof(exe) - 1)) {
         return -1;
     }
     exe[len] = '\0';
@@ -47,9 +56,101 @@ static int allowed_commands_path(char *out, size_t out_size) {
 
     // resolved is <release>/bin/.sudo (or .../bin/cadinstall_*.py); the allow
     // list sits next to it in <release>/etc/allowed_commands.
-    char *bin_dir = dirname(resolved);
+    bin_dir = dirname(resolved);
     if (snprintf(out, out_size, "%s/../etc/allowed_commands", bin_dir) >= (int) out_size) {
         return -1;
+    }
+    return 0;
+}
+
+/*
+ Open an allow list and confirm it is safe to trust.
+
+ The file decides which commands this setuid binary will run as its owner, so
+ the decision is made on the open file rather than on a path: one open() and
+ then fstat() on that descriptor cannot be raced by swapping the file after a
+ separate check, which an access()/stat()/fopen() sequence can.
+
+ O_NOFOLLOW refuses a symlink, so the list cannot be redirected at a file
+ someone else controls. O_NONBLOCK matters for the same reason: open() on a
+ FIFO waits for a writer, so without it a fifo left in place of the list would
+ hang every invocation of this setuid binary.
+
+ Trusted means:
+   * opened without following a symlink;
+   * a regular file (the fstat check below catches a fifo, socket or device);
+   * owned by the account this binary runs as, or by root;
+   * not writable by group or other.
+
+ Returns the open stream, or NULL when the file is missing or not trusted.
+*/
+static FILE *open_trusted_allow_list(const char *path, const char *label) {
+    FILE *handle;
+    struct stat info;
+    int fd;
+    int flags;
+
+    fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return NULL;
+    }
+
+    if (fstat(fd, &info) != 0) {
+        fprintf(stderr, "Cannot inspect %s allow list %s\n", label, path);
+        close(fd);
+        return NULL;
+    }
+
+    if (!S_ISREG(info.st_mode)) {
+        fprintf(stderr, "Refusing %s allow list %s: not a regular file\n", label, path);
+        close(fd);
+        return NULL;
+    }
+
+    if (info.st_uid != geteuid() && info.st_uid != 0) {
+        fprintf(stderr,
+                "Refusing %s allow list %s: owned by uid %ld, expected %ld or 0\n",
+                label, path, (long) info.st_uid, (long) geteuid());
+        close(fd);
+        return NULL;
+    }
+
+    if ((info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        fprintf(stderr,
+                "Refusing %s allow list %s: writable by group or other\n", label, path);
+        close(fd);
+        return NULL;
+    }
+
+    // Clear O_NONBLOCK so the reads behave as ordinary buffered file reads.
+    flags = fcntl(fd, F_GETFL);
+    if (flags == -1 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == -1) {
+        fprintf(stderr, "Cannot prepare %s allow list %s\n", label, path);
+        close(fd);
+        return NULL;
+    }
+
+    handle = fdopen(fd, "r");
+    if (handle == NULL) {
+        close(fd);
+        return NULL;
+    }
+    return handle;
+}
+
+static int command_is_allowed(FILE *handle, const char *command) {
+    char allowed_command[MAX_COMMAND_LENGTH];
+
+    while (fgets(allowed_command, MAX_COMMAND_LENGTH, handle) != NULL) {
+        // remove the newline character
+        allowed_command[strcspn(allowed_command, "\n")] = 0;
+
+        if (allowed_command[0] == '#') {
+            continue;
+        }
+        if (strcmp(allowed_command, command) == 0) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -59,6 +160,11 @@ int main(int argc, char *argv[]) {
     char *arguments[500];
     int i = 0;
     int noOfArgs = 0;
+    char release_path[PATH_MAX];
+    const char *release_label = "release";
+    const char *fallback_label = "fallback";
+    FILE *allowed_commands_file = NULL;
+    int allowed = 0;
 
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <command>\n", argv[0]);
@@ -74,43 +180,21 @@ int main(int argc, char *argv[]) {
     }
     arguments[noOfArgs] = NULL;
 
-    char allowed_commands_path_buf[PATH_MAX];
-    const char *allowed_commands_path_used = FALLBACK_ALLOWED_COMMANDS_FILE;
-
-    if (allowed_commands_path(allowed_commands_path_buf, sizeof(allowed_commands_path_buf)) == 0 &&
-        access(allowed_commands_path_buf, R_OK) == 0) {
-        allowed_commands_path_used = allowed_commands_path_buf;
+    // Prefer the allow list of the release this binary belongs to, and fall
+    // back to the installed release when that one is missing or untrusted.
+    if (allowed_commands_path(release_path, sizeof(release_path)) == 0) {
+        allowed_commands_file = open_trusted_allow_list(release_path, release_label);
     }
-
-    FILE *allowed_commands_file;
-    char allowed_command[MAX_COMMAND_LENGTH];
-    int allowed = 0;
-   
-    // Check if the allowed_commands file exists
-    if (access(allowed_commands_path_used, F_OK) == -1) {
-        fprintf(stderr, "Allowed commands file does not exist: %s\n", allowed_commands_path_used);
-        exit(1);
-    }
-    allowed_commands_file = fopen(allowed_commands_path_used, "r");
     if (allowed_commands_file == NULL) {
-        perror("fopen");
+        allowed_commands_file = open_trusted_allow_list(FALLBACK_ALLOWED_COMMANDS_FILE, fallback_label);
+    }
+    if (allowed_commands_file == NULL) {
+        fprintf(stderr, "No trusted allowed_commands file found (tried the release and %s)\n",
+                FALLBACK_ALLOWED_COMMANDS_FILE);
         exit(1);
     }
 
-    while (fgets(allowed_command, MAX_COMMAND_LENGTH, allowed_commands_file) != NULL) {  
-        // remove the newline character
-        allowed_command[strcspn(allowed_command, "\n")] = 0;
-
-        if (allowed_command[0] == '#') {
-            continue;
-        }
-        if (strcmp(allowed_command, command) == 0) {
-            allowed = 1;
-            break;
-        }
-
-    }
-
+    allowed = command_is_allowed(allowed_commands_file, command);
     fclose(allowed_commands_file);
 
     if (!allowed) {
