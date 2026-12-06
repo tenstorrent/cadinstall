@@ -30,6 +30,71 @@ There is currently only one subcommand supported - install. Run the subcommand w
 python cadinstall.py install --help
 ```
 
+## Modulefiles
+
+`install` gives the version it publishes a modulefile:
+
+- `--modulefile PATH` installs PATH as `<version>` for this release and leaves
+  the tool's template untouched. Later installations of the same tool inherit
+  it, so a version can carry its own environment without replacing the default
+  everyone else uses.
+- Without `--modulefile` the version modulefile is a hard link to the modulefile
+  of the most recently installed version of the tool. A tool that has no other
+  version yet links to its template, preferring `.commonModuleFile` over
+  `commonModuleFile`, and a tool with no template at all gets a generated
+  `.commonModuleFile`.
+
+Hard links mean deleting one version's modulefile cannot change or break another
+version's. A first install of a brand-new tool also creates the vendor/tool and
+modulefile directories with the release mode (`2755`) and ownership, so no
+privileged bootstrap step is needed.
+
+## Deleting a release
+
+`delete` removes the version directory and its modulefile, and refuses to leave a
+broken symlink behind: if `latest`, `stable`, `current` or any other symlink in
+the tool directory still points at the version, it names the links and asks for
+them to be re-pointed with `addlink` first. Pass `--remove-links` to delete them
+with the version; deleting the last installed version always removes them.
+`--yes` skips the interactive `DELETE` confirmation for automated use.
+
+## Deploying the setuid helper
+
+`src/sudo.c` is the setuid binary that runs a command as its owner. It reads the
+command allow list from `<release>/etc/allowed_commands`, resolving it from
+`/proc/self/exe`, so the list always belongs to the release the binary was
+installed from (with `/tools_vendor/FOSS/cadinstall/latest/etc/allowed_commands`
+as the fallback).
+
+The list decides what this binary may run as its owner, so it is opened with
+`O_NOFOLLOW | O_NONBLOCK` and then checked with `fstat` on the descriptor that
+is read. The file must be a regular file, not a symlink or a fifo, owned by the
+account the binary runs as or by root, and not writable by group or other.
+Anything else is refused and the command does not run; a missing or untrusted
+list fails closed rather than falling back to "allow".
+
+```bash
+gcc -o ../bin/.sudo sudo.c
+sudo chown cadtools:vendor_tools ../bin/.sudo
+sudo chmod 755 ../bin/.sudo
+sudo chmod u+s ../bin/.sudo
+```
+
+## Staged files
+
+An install stages small files (`.cadinstall.metadata`, a generated modulefile
+template) in `TMPDIR` and copies them to the publish host as the install
+account. The staging copies are created owner-only (`0700`/`0600`) and handed to
+the install account, so no group or other permission is needed while the file
+exists locally. The installed copy carries the permissions it actually needs:
+`0644` for a modulefile, which every user that loads it must be able to read.
+
+## Publishing metadata
+
+`attach` copies post-install metadata files (`metadata.json`, `install.log.zst`,
+`manifest.jsonl.zst`, `signature.json`) into `<release>/.ttconjurer/`. It never
+changes anything else in the release.
+
 ## No-Setuid Mode (Listener Daemon)
 
 For environments where setuid functionality is disabled or unavailable (such as inside containers), cadinstall supports a listener daemon mode. The listener runs as a privileged user and executes commands on behalf of cadinstall.

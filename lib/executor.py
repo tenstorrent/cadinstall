@@ -14,6 +14,13 @@ import json
 import socket
 import logging
 
+# Imported at module level so the setuid probe can be unit tested by patching
+# lib.executor.pwd / lib.executor.subprocess (it used to import them inside the
+# function, which no longer matched the way the probe is exercised).
+import pwd  # noqa: F401
+import subprocess  # noqa: F401
+
+
 logger = logging.getLogger('cadinstall')
 
 # Global execution mode

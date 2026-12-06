@@ -93,6 +93,142 @@ def ensure_dest_directory(path, dest_host):
         )
 
 
+# --------------------------------------------------------------------------- #
+# Small host-agnostic helpers                                                 #
+#                                                                             #
+# Every path check in this file has to work locally and on the publish host.   #
+# Read-only probes run as the calling user (they only need read access) and    #
+# everything that modifies the tree goes through run_command(), which applies  #
+# the setuid helper or the listener.                                          #
+# --------------------------------------------------------------------------- #
+
+def _is_same_host(dest_host):
+    return check_same_host(dest_host) == 0
+
+
+def _probe(dest_host, command):
+    """Run a read-only command on dest_host and return (status, stdout)."""
+    if _is_same_host(dest_host):
+        return run_command_with_output(command, log_stdout=False, log_stderr=False, force_run=True)
+    return run_command_with_output("/usr/bin/ssh %s %s" % (dest_host, command),
+                                   log_stdout=False, log_stderr=False, force_run=True)
+
+
+def _apply(dest_host, command):
+    """Run a command that changes dest_host through the privileged executor."""
+    if _is_same_host(dest_host):
+        return run_command(command)
+    return run_command("/usr/bin/ssh %s %s" % (dest_host, command))
+
+
+def _path_exists(dest_host, path):
+    status, _ = _probe(dest_host, "/bin/test -e %s" % shlex.quote(path))
+    return status == 0
+
+
+def _is_directory(dest_host, path):
+    status, _ = _probe(dest_host, "/bin/test -d %s" % shlex.quote(path))
+    return status == 0
+
+
+def _is_symlink(dest_host, path):
+    status, _ = _probe(dest_host, "/bin/test -L %s" % shlex.quote(path))
+    return status == 0
+
+
+def _is_regular_file(dest_host, path):
+    status, _ = _probe(dest_host, "/bin/test -f %s && ! /bin/test -L %s"
+                       % (shlex.quote(path), shlex.quote(path)))
+    return status == 0
+
+
+def _readlink(dest_host, path):
+    status, output = _probe(dest_host, "/usr/bin/readlink %s" % shlex.quote(path))
+    if status != 0:
+        return ""
+    return output.strip()
+
+
+def _list_dir(dest_host, path, include_hidden=False):
+    """Entry names in path, excluding '.' and '..' (and dot names by default)."""
+    status, output = _probe(dest_host, "/usr/bin/ls -1a %s" % shlex.quote(path))
+    if status != 0:
+        return []
+    names = []
+    for line in output.splitlines():
+        name = line.strip()
+        if not name or name in ('.', '..'):
+            continue
+        if not include_hidden and name.startswith('.'):
+            continue
+        names.append(name)
+    return names
+
+
+def _mtime(dest_host, path):
+    status, output = _probe(dest_host, "/usr/bin/stat -c %%Y %s" % shlex.quote(path))
+    if status != 0:
+        return None
+    try:
+        return int(output.strip())
+    except ValueError:
+        return None
+
+
+def _missing_dirs(dest_host, path):
+    """
+    The directories under path (and path itself) that do not exist yet.
+
+    Only those have to be given dest_mode and the install ownership; parents
+    that already exist keep the ownership and mode their package uses.
+    """
+    missing = []
+    current = path.rstrip('/')
+    while current and current != '/' and not _is_directory(dest_host, current):
+        missing.insert(0, current)
+        current = os.path.dirname(current)
+    return missing
+
+
+def ensure_install_tree(path, dest_host, group):
+    """
+    mkdir -p path, then give every directory created here dest_mode and
+    cadtools:<group> ownership.
+
+    A first install of a vendor/tool (or of a modulefile directory) used to
+    leave the new parents with the caller's umask and ownership, which does not
+    match the release conventions and can make a later publish fail.
+    """
+    mode = dest_mode_octal()
+    created = _missing_dirs(dest_host, path)
+
+    mkdir_status = _apply(dest_host, "/usr/bin/mkdir -p %s" % shlex.quote(path))
+    if mkdir_status != 0:
+        logger.error("Failed to create directory: %s on %s" % (path, dest_host))
+        return mkdir_status
+
+    if not created:
+        return 0
+
+    if lib.my_globals.get_pretend():
+        for directory in created:
+            logger.info("Pretend mode: would create %s with mode %s and owner %s:%s"
+                        % (directory, mode, cadtools_user, group))
+        return 0
+
+    owner_group = shell_owner_group(cadtools_user, group)
+    for directory in created:
+        logger.info("Created %s with mode %s and owner %s" % (directory, mode, owner_group))
+        chmod_status = _apply(dest_host, "/usr/bin/chmod %s %s" % (mode, shlex.quote(directory)))
+        if chmod_status != 0:
+            logger.warning("Could not chmod %s to %s on %s" % (directory, mode, dest_host))
+        chown_status = _apply(dest_host, "/usr/bin/chown -h %s %s"
+                             % (owner_group, shlex.quote(directory)))
+        if chown_status != 0:
+            logger.warning("Could not chown %s to %s on %s" % (directory, owner_group, dest_host))
+    return 0
+
+
 def apply_install_permissions(dest, dest_host, group):
     """
     Force installed tree to dest_mode directories, non-group-writable files,
@@ -120,12 +256,40 @@ def apply_install_permissions(dest, dest_host, group):
             logger.warning("Could not fully apply install permissions with: %s" % command)
 
 
-def install_tool(vendor, tool, version, src, group, dest_host, dest):
+def build_rsync_options(excludes=None, no_default_excludes=False):
+    """
+    Build the rsync options for a release copy.
+
+    By default the exclusion list shipped in etc/rsync_exclude_list.txt is
+    applied, which keeps editor droppings and NFS/Pure artefacts out of a
+    release. --no-default-excludes drops that list and --exclude adds patterns,
+    so a release that has to ship something the default list excludes (for
+    example precompiled __pycache__ directories) can be published without a
+    second copy pass.
+
+    .cadinstall.metadata and the .ttconjurer provenance directory are always
+    excluded from the source: cadinstall owns the metadata file and writes it
+    itself, and provenance is attached after the copy.
+    """
+    options = ["-av", "--chmod=%s" % rsync_chmod]
+    if not no_default_excludes:
+        options.append("--exclude-from=%s" % rsync_exclude_file)
+    for pattern in excludes or []:
+        options.append("--exclude=%s" % shlex.quote(pattern))
+    options.append("--exclude=%s" % shlex.quote(".cadinstall.metadata"))
+    options.append("--exclude=%s" % shlex.quote(".ttconjurer"))
+    return " ".join(options)
+
+
+def install_tool(vendor, tool, version, src, group, dest_host, dest,
+                 excludes=None, no_default_excludes=False):
     """
     Install a tool to the specified destination.
     
     Args:
         dest_host: The host with write access to /tools_vendor (from siteHash)
+        excludes: extra rsync --exclude patterns
+        no_default_excludes: skip etc/rsync_exclude_list.txt
 
     Note:
         The caller (install subcommand) validates that the destination does not
@@ -133,6 +297,12 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
         The destination directory is also pre-created by write_metadata so the
         deletion metadata is in place before anything is copied in, so this
         function intentionally does not re-run check_dest here.
+
+        With --force the destination may already exist. Every file is then
+        copied again, but rsync is also run with --delete so entries that are
+        no longer in the source tree do not survive as stale files of the new
+        release. Without --delete a re-install of the same version can leave
+        files behind that were removed upstream.
     """
     check_src(src)
 
@@ -141,6 +311,13 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
     # Create the destination with dest_mode before rsync so umask 0002 cannot
     # leave the version directory group-writable (775).
     ensure_dest_directory(dest, dest_host)
+
+    force = lib.my_globals.get_force()
+    options = build_rsync_options(excludes, no_default_excludes)
+    if force:
+        # --delete only makes sense when the version directory already exists;
+        # it is still correct for a fresh copy, where nothing is removed.
+        options = options + " --delete"
 
     # Use local rsync if same host, SSH rsync if different host
     # Since /tools_vendor is only writable on specific hosts (siteHash), we must check the actual host
@@ -151,7 +328,7 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
     if check_same_host(dest_host) == 0:
         command = (
             "%s %s --chown=%s %s/ %s/"
-            % (rsync, rsync_options, owner_group, src, dest)
+            % (rsync, options, owner_group, src, dest)
         )
     else:
         # Different host - use SSH rsync. chmod the dest dir that mkdir creates
@@ -161,7 +338,7 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
             "--rsync-path=\'%s -p %s && /usr/bin/chmod %s %s && %s\' %s/ %s:%s/"
             % (
                 rsync,
-                rsync_options,
+                options,
                 owner_group,
                 mkdir,
                 dest,
@@ -231,7 +408,7 @@ def _build_metadata_lines(user, started_on, completed_on=None, comment=None):
     return lines
 
 
-def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None):
+def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None, group=None):
     """
     Write installation metadata to the destination directory.
 
@@ -253,6 +430,7 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None)
         comment:      Optional release details from --comment. Written on both
                       the initial and completion metadata files. Blank values
                       are omitted.
+        group:        Install group for directories created by this call.
 
     Returns:
         The rsync exit status (0 on success).
@@ -267,6 +445,7 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None)
     user = getpass.getuser()
     metadata = ".cadinstall.metadata"
     dest_metadata = dest + "/" + metadata
+    install_group = group or dest_group
 
     phase = "completion" if completed_on is not None else "initial"
     same_host = (check_same_host(dest_host) == 0)
@@ -275,27 +454,36 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None)
     # The staged file is written by this process but copied by rsync, which may
     # run outside this process's mount namespace (listener mode). Honor TMPDIR so
     # a sandboxed caller with a private /tmp can point it at storage both can see.
+    #
+    # The staging tree is written by this process and read only by the copy that
+    # follows, so it stays owner-only: the directories and the metadata file are
+    # created 0700/0600 and then given to cadtools, which is the account that
+    # reads them. No group or other permission is needed at any point.
     stage = tempfile.mkdtemp(prefix="%s.%s.%d." % (metadata, user, pid), dir=tempfile.gettempdir())
     try:
-        os.chmod(stage, 0o755)
         stage_version = os.path.join(stage, os.path.basename(dest.rstrip("/")))
         os.mkdir(stage_version)
-        os.chmod(stage_version, 0o755)
         tmp_metadata = os.path.join(stage_version, metadata)
-        with open(tmp_metadata, 'w') as f:
+        fd = os.open(tmp_metadata, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as f:
             for line in _build_metadata_lines(user, started_on, completed_on, comment=comment):
                 f.write(line)
-        os.chmod(tmp_metadata, 0o755)
+        if completed_on is None:
+            # The initial write stages a directory tree, so the copy has to
+            # traverse it; hand the whole tree to the installer account.
+            _give_staged_file_to_installer(stage, tmp_metadata, install_group, [stage_version])
+        else:
+            # The completion write is one small file inside an existing release
+            # directory, so only the file itself is handed over.
+            _give_staged_file_to_installer(stage, tmp_metadata, install_group)
 
         if completed_on is None:
             # rsync will not create missing parents, so make sure the tool
-            # directory exists. The version directory itself is created by rsync.
+            # directory exists. A brand-new vendor/tool tree is created here, so
+            # it gets dest_mode and the install ownership as well. The version
+            # directory itself is created by rsync.
             parent = os.path.dirname(dest.rstrip("/"))
-            if same_host:
-                mkdir_command = "%s -p %s" % (mkdir, parent)
-            else:
-                mkdir_command = "/usr/bin/ssh %s %s -p %s" % (dest_host, mkdir, parent)
-            if run_command(mkdir_command) != 0:
+            if ensure_install_tree(parent, dest_host, install_group) != 0:
                 logger.error("Failed to create directory: %s on %s" % (parent, dest_host))
                 return 1
 
@@ -348,9 +536,13 @@ def check_tmpdir_access():
     fd, probe = tempfile.mkstemp(
         prefix=".cadinstall.probe.%s.%d." % (getpass.getuser(), os.getpid()), dir=tmpdir)
     try:
+        # mkstemp creates the probe owner-only. It is handed to cadtools instead
+        # of being made group/other readable, so the probe tests exactly the
+        # access the copy that follows will have (its own directory, never TMPDIR
+        # itself, is chowned).
         with os.fdopen(fd, 'w') as f:
             f.write("cadinstall TMPDIR probe\n")
-        os.chmod(probe, 0o644)
+        _hand_file_to_installer(probe, dest_group)
         status, _ = run_command_with_output("/bin/test -r %s" % probe, log_stderr=False, force_run=True)
     finally:
         os.remove(probe)
@@ -363,7 +555,124 @@ def check_tmpdir_access():
     logger.info("TMPDIR check passed - %s can read files in %s" % (cadtools_user, tmpdir))
     return True
 
-def delete_tool(vendor, tool, version, dest_host, dest):
+def tool_directory(dest, vendor, tool):
+    """The directory that holds every version of a tool."""
+    return "%s/%s/%s" % (dest, vendor, tool)
+
+
+def tool_dir_of(dest):
+    """
+    The tool directory that holds dest, where dest is a version directory.
+
+    delete_tool() receives the version directory (e.g.
+    /tools_vendor/FOSS/boost/1.89.0) rather than the release root, so the
+    directory holding the symlinks is its parent.
+    """
+    return os.path.dirname(dest.rstrip('/'))
+
+
+def versions_targeting(dest, vendor, tool, version, dest_host):
+    """
+    Symlinks in the tool directory that resolve to version.
+
+    A link is counted when its target, with any ./ prefix and trailing slash
+    removed, is exactly the version being deleted. Links that point elsewhere
+    (another version, or a nested path) are left alone.
+    """
+    tool_dir = tool_dir_of(dest)
+    links = []
+    for name in _list_dir(dest_host, tool_dir, include_hidden=True):
+        path = os.path.join(tool_dir, name)
+        if not _is_symlink(dest_host, path):
+            continue
+        target = _readlink(dest_host, path).lstrip('./').rstrip('/')
+        if target == version:
+            links.append(name)
+    return links
+
+
+def remaining_versions(dest, vendor, tool, version, dest_host):
+    """Installed version directories other than version, in the tool directory."""
+    tool_dir = tool_dir_of(dest)
+    remaining = []
+    for name in _list_dir(dest_host, tool_dir, include_hidden=True):
+        if name == version or name.startswith('.'):
+            continue
+        path = os.path.join(tool_dir, name)
+        if _is_directory(dest_host, path) and not _is_symlink(dest_host, path):
+            remaining.append(name)
+    return remaining
+
+
+def modulefiles_referencing(dest_host, module_dir, version):
+    """Version modulefiles in module_dir that are symlinks to version's modulefile."""
+    dependents = []
+    for name in _list_dir(dest_host, module_dir, include_hidden=True):
+        if name in MODULEFILE_TEMPLATE_NAMES or name == version:
+            continue
+        path = os.path.join(module_dir, name)
+        if not _is_symlink(dest_host, path):
+            continue
+        if _readlink(dest_host, path).lstrip('./') == version:
+            dependents.append(name)
+    return dependents
+
+
+def remove_modulefile(vendor, tool, version, dest_host):
+    """
+    Remove <module_dir>/<version> and keep the other modulefiles intact.
+
+    A modulefile symlink that points at the version being removed is
+    re-targeted first: at the file that version's entry resolves to, so the
+    dependent version keeps loading the same content, or at the remaining
+    template when the target is being removed as well. Version modulefiles
+    installed by cadinstall are hard links, so removing one cannot break
+    another one.
+    """
+    module_dir = module_dir_path(vendor, tool)
+    module_file = "%s/%s" % (module_dir, version)
+
+    if not _path_exists(dest_host, module_file) and not _is_symlink(dest_host, module_file):
+        logger.info("No modulefile to remove: %s" % module_file)
+        return 0
+
+    if _is_symlink(dest_host, module_file):
+        target = _readlink(dest_host, module_file).lstrip('./')
+        replacement = None
+        if target:
+            resolved = os.path.join(module_dir, target)
+            if _path_exists(dest_host, resolved) and not os.path.basename(resolved) in MODULEFILE_TEMPLATE_NAMES:
+                replacement = target
+            elif _path_exists(dest_host, resolved):
+                replacement = None
+            else:
+                template = _resolve_modulefile_template(dest_host, module_dir)
+                replacement = os.path.basename(template) if template else None
+        for name in modulefiles_referencing(dest_host, module_dir, version):
+            dependent = os.path.join(module_dir, name)
+            if replacement:
+                logger.info("Re-pointing %s at %s" % (dependent, replacement))
+                status = _apply(dest_host, "/usr/bin/ln -sfn %s %s"
+                                % (shlex.quote(replacement), shlex.quote(dependent)))
+            else:
+                # Nothing left to point at: replace the symlink with a copy of
+                # its content so the dependent version keeps a usable modulefile.
+                logger.info("Copying %s content into %s before removing it" % (dependent, module_file))
+                status = _apply(dest_host, "/usr/bin/cp -L %s %s"
+                                % (shlex.quote(module_file), shlex.quote(dependent)))
+            if status != 0:
+                logger.warning("Could not update dependent modulefile %s" % dependent)
+
+    status = _apply(dest_host, "/usr/bin/rm -f %s" % shlex.quote(module_file))
+    if status != 0:
+        logger.warning("Failed to remove modulefile: %s on %s" % (module_file, dest_host))
+        return status
+
+    logger.info("Removed modulefile: %s on %s" % (module_file, dest_host))
+    return 0
+
+
+def delete_tool(vendor, tool, version, dest_host, dest, yes=False, remove_links=False):
     """
     Delete a previously installed vendor/tool/version from the specified destination.
 
@@ -374,8 +683,17 @@ def delete_tool(vendor, tool, version, dest_host, dest):
          must contain the installing user's name; only that user may delete.
       3. The deletion must occur within ``delete_time_limit`` minutes of the
          original installation time.
-      4. The caller must interactively type "DELETE" (all caps) to confirm.
-      5. Pretend mode reports whether all conditions are met but does not
+      4. A version that latest/current/stable (or any other symlink in the tool
+         directory) still points at must not be deleted while other versions
+         remain: the links would be left broken. Re-target them with
+         `cadinstall addlink` first, or pass --remove-links. When the last
+         installed version is deleted, those links cannot point anywhere, so
+         they are removed with it.
+      5. The version's modulefile is removed as well, after any modulefile that
+         referenced it is re-pointed, so no version keeps a dangling modulefile.
+      6. The caller must interactively type "DELETE" (all caps) to confirm,
+         unless --yes was given.
+      7. Pretend mode reports whether all conditions are met but does not
          actually remove anything.
 
     Args:
@@ -385,6 +703,9 @@ def delete_tool(vendor, tool, version, dest_host, dest):
         dest_host: The host with write access to /tools_vendor (from siteHash).
         dest:      The full destination path
                    (e.g. /tools_vendor/synopsys/vcs/2023.12).
+        yes:       Skip the interactive confirmation.
+        remove_links: Remove symlinks that point at version even when other
+                   versions remain, instead of refusing.
 
     Returns:
         0 on success, exits the program on any failure.
@@ -552,49 +873,99 @@ def delete_tool(vendor, tool, version, dest_host, dest):
                 (elapsed_minutes, delete_time_limit))
 
     # ------------------------------------------------------------------ #
+    # 5b. Symlinks that point at this version                            #
+    #                                                                     #
+    # Deleting a version a link still points at leaves that link broken.  #
+    # While another version exists the link can be re-targeted, so refuse  #
+    # and ask for that. When this is the last version there is nothing to  #
+    # point at, so the links are removed together with it (or when         #
+    # --remove-links asks for it explicitly).                             #
+    # ------------------------------------------------------------------ #
+    links = versions_targeting(dest, vendor, tool, version, dest_host) if not pretend \
+        else []
+    other_versions = remaining_versions(dest, vendor, tool, version, dest_host) if not pretend \
+        else []
+    remove_link_names = []
+
+    if links:
+        if other_versions and not remove_links:
+            logger.error("Cannot delete %s/%s/%s: these symlinks in %s still point at it:"
+                         % (vendor, tool, version, tool_dir_of(dest)))
+            for name in links:
+                logger.error("  %s -> %s" % (name, version))
+            logger.error("")
+            logger.error("Re-target each one first, for example:")
+            logger.error("  cadinstall.py addlink --vendor %s --tool %s --version %s --link %s"
+                         % (vendor, tool, other_versions[-1], links[0]))
+            logger.error("or delete the version and its symlinks with --remove-links.")
+            logger.error("Nothing has been changed.")
+            sys.exit(1)
+        remove_link_names = links
+        logger.info("Symlinks that will be removed with this version: %s"
+                    % ', '.join(remove_link_names))
+
+    # ------------------------------------------------------------------ #
     # 6. Interactive confirmation — user must type DELETE                 #
     # ------------------------------------------------------------------ #
     if pretend:
         logger.info("Pretend mode: all conditions are met. In a real run the user "
                      "would be prompted to type 'DELETE' to confirm removal of:")
         logger.info("  %s on %s" % (dest, dest_host))
+        if remove_link_names:
+            logger.info("Pretend mode: would also remove symlinks: %s"
+                        % ', '.join(remove_link_names))
+        logger.info("Pretend mode: would remove modulefile %s/%s"
+                    % (module_dir_path(vendor, tool), version))
         logger.info("Pretend mode: no actual removal performed.")
         return 0
 
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("WARNING: You are about to permanently delete:")
-    logger.info("  %s on %s" % (dest, dest_host))
-    logger.info("")
-    logger.info("Type DELETE (all caps) to confirm: ")
-    logger.info("=" * 70)
+    if yes:
+        logger.info("--yes specified: skipping the DELETE confirmation.")
+    else:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("WARNING: You are about to permanently delete:")
+        logger.info("  %s on %s" % (dest, dest_host))
+        for name in remove_link_names:
+            logger.info("  symlink %s" % os.path.join(tool_dir_of(dest), name))
+        logger.info("")
+        logger.info("Type DELETE (all caps) to confirm: ")
+        logger.info("=" * 70)
 
-    try:
-        confirmation = input("Confirm deletion by typing DELETE: ")
-    except (EOFError, KeyboardInterrupt):
-        logger.error("\nDeletion cancelled.")
-        sys.exit(1)
+        try:
+            confirmation = input("Confirm deletion by typing DELETE: ")
+        except (EOFError, KeyboardInterrupt):
+            logger.error("\nDeletion cancelled.")
+            sys.exit(1)
 
-    if confirmation != "DELETE":
-        logger.error("Confirmation failed. You typed '%s' instead of 'DELETE'." % confirmation)
-        logger.error("Deletion cancelled.")
-        sys.exit(1)
+        if confirmation != "DELETE":
+            logger.error("Confirmation failed. You typed '%s' instead of 'DELETE'." % confirmation)
+            logger.error("Deletion cancelled.")
+            sys.exit(1)
 
     logger.info("Confirmation accepted. Proceeding with deletion ...")
 
     # ------------------------------------------------------------------ #
     # 7. Perform the actual removal                                      #
     # ------------------------------------------------------------------ #
-    if is_local:
-        rm_command = "/usr/bin/rm -rf %s" % dest
-    else:
-        rm_command = "/usr/bin/ssh %s /usr/bin/rm -rf %s" % (dest_host, dest)
+    for name in remove_link_names:
+        link_path = os.path.join(tool_dir_of(dest), name)
+        link_status = _apply(dest_host, "/usr/bin/rm -f %s" % shlex.quote(link_path))
+        if link_status != 0:
+            logger.error("Failed to remove symlink: %s on %s" % (link_path, dest_host))
+            sys.exit(1)
+        logger.info("Removed symlink: %s on %s" % (link_path, dest_host))
 
-    status = run_command(rm_command)
-
-    if status != 0:
+    rm_status = _apply(dest_host, "/usr/bin/rm -rf %s" % shlex.quote(dest))
+    if rm_status != 0:
         logger.error("Something failed during the deletion. Exiting ...")
         sys.exit(1)
+
+    # The modulefile goes with the version it belongs to. Removing it after the
+    # release directory means a failure here leaves a modulefile pointing at a
+    # missing release, which is visible, rather than a release missing its
+    # modulefile, which is not.
+    remove_modulefile(vendor, tool, version, dest_host)
 
     logger.info("Successfully deleted %s/%s/%s on %s" % (vendor, tool, version, dest_host))
     return 0
@@ -716,79 +1087,348 @@ def check_module_permissions(vendor, tool, dest_host):
     logger.error("Could not find any existing parent directory for module path: %s on %s" % (vendor_tool_path, dest_host))
     return False
 
-def install_module_files(vendor, tool, version, dest_host):
+MODULEFILE_DEFAULT_NAME = ".commonModuleFile"
+MODULEFILE_LEGACY_NAMES = ("commonModuleFile",)
+# Names that are templates rather than selectable versions.
+MODULEFILE_TEMPLATE_NAMES = (MODULEFILE_DEFAULT_NAME,) + MODULEFILE_LEGACY_NAMES
+
+
+def module_dir_path(vendor, tool):
+    """The modulefile directory for vendor/tool, e.g. .../modulefiles/FOSS/boost."""
+    return "%s/%s/%s" % (module_path, vendor, tool)
+
+
+def default_modulefile_text(vendor, tool):
     """
-    Install module files for the given vendor/tool/version.
-    Creates symlinks pointing to commonModuleFile in the module path.
-    
+    The template written for a tool that has none yet.
+
+    It matches what the release conventions expect from a generated modulefile:
+    the tool name and version come from the module being loaded, and $baseDir is
+    the tool directory that holds every version directory.
+    """
+    return """#%%Module1.0#####################################################################
+##
+## modules modulefile
+##
+proc ModulesHelp { } {
+        global version prefix tool
+
+        puts stderr "\\tLoads the environment for \\$tool"
+        puts stderr "\\n\\tVersion \\$version\\n"
+}
+
+set     tool            "%(tool)s"
+set     version         [file tail [module-info name]]
+set     baseDir         %(base)s
+
+conflict            "[file dirname [module-info name]]"
+
+module-whatis       "Loads the \\$tool environment for version \\$version"
+
+prepend-path    PATH    \\$baseDir/\\$version/bin
+
+if { [module-info mode load] } {
+        puts stderr "Loading:   \\$tool version \\$version"
+}
+if { [module-info mode remove] } {
+        puts stderr "Unloading: \\$tool version \\$version"
+}
+""" % {"tool": tool, "base": "%s/%s/%s" % (dest, vendor, tool)}
+
+
+def _copy_file(dest_host, local_path, dest_path, group, mode="644"):
+    """Copy a local file to dest_path with ownership cadtools:<group>."""
+    owner_group = shell_owner_group(cadtools_user, group)
+    remote = "%s:%s" % (dest_host, dest_path) if not _is_same_host(dest_host) else dest_path
+    command = "/usr/bin/rsync -avp --chmod=F%s --chown=%s %s %s" % (
+        mode.lstrip('0') or '644', owner_group, shlex.quote(local_path), remote)
+    status = run_command(command)
+    if status != 0:
+        logger.error("Failed to copy %s to %s on %s" % (local_path, dest_path, dest_host))
+    return status
+
+
+def _write_default_modulefile_template(dest_host, module_dir, vendor, tool, group):
+    """
+    Create <module_dir>/.commonModuleFile for a tool that has no template yet.
+
+    The template is staged in TMPDIR because rsync copies it as cadtools. Rather
+    than widening it so cadtools can read it, the staged copy is given to
+    cadtools outright and left owner-only: nothing outside the install account
+    ever has a reason to read the staging copy, and the installed modulefile it
+    is copied to carries the permissions a modulefile needs. It is created with
+    O_EXCL so an existing file is never adopted.
+    """
+    template = os.path.join(module_dir, MODULEFILE_DEFAULT_NAME)
+    logger.info("No modulefile template for %s/%s; creating %s on %s"
+                % (vendor, tool, template, dest_host))
+
+    stage = tempfile.mkdtemp(prefix=".cadinstall.modulefile.%s.%d." % (getpass.getuser(), os.getpid()),
+                             dir=tempfile.gettempdir())
+    try:
+        local = os.path.join(stage, MODULEFILE_DEFAULT_NAME)
+        fd = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(default_modulefile_text(vendor, tool))
+        _give_staged_file_to_installer(stage, local, group)
+        return _copy_file(dest_host, local, template, group)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _hand_file_to_installer(path, group):
+    """Give one file to the install account and leave it owner-only."""
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    _chown_to_installer(path, group)
+
+
+def _chown_to_installer(path, group):
+    """chown -h one path to the install account through the local executor."""
+    owner_group = shell_owner_group(cadtools_user, group)
+    status = run_command("/usr/bin/chown -h %s %s" % (owner_group, shlex.quote(path)))
+    if status != 0:
+        logger.warning("Could not give %s to %s; the copy may not be able to read it"
+                       % (path, owner_group))
+
+
+def _give_staged_file_to_installer(stage, local_path, group, extra_dirs=()):
+    """
+    Hand a staged directory tree to the account that copies it, owner-only.
+
+    cadtools has to read the staging directory and the file in it, but not
+    because of anyone else: the simplest way to express that is to make
+    cadtools the owner, which leaves the mode at 0700/0600 with no group or
+    other permission at all.
+
+    Only paths this process created may be passed here: the caller owns stage,
+    so chowning it cannot disturb a shared directory.
+
+    The staging directory is always local (this process's TMPDIR), so the chown
+    runs through the local executor rather than over the destination host.
+    """
+    os.chmod(stage, stat.S_IRWXU)
+    os.chmod(local_path, stat.S_IRUSR | stat.S_IWUSR)
+    for directory in extra_dirs:
+        os.chmod(directory, stat.S_IRWXU)
+    for path in (stage, local_path, *extra_dirs):
+        _chown_to_installer(path, group)
+
+
+def _resolve_modulefile_template(dest_host, module_dir):
+    """
+    The template a new version modulefile is linked to, or None.
+
+    .commonModuleFile is preferred: a dot name does not show up in
+    `module avail` on its own, so a tool can keep its template out of the
+    selectable versions without a module-hide entry.
+    """
+    for name in MODULEFILE_TEMPLATE_NAMES:
+        candidate = os.path.join(module_dir, name)
+        if _is_regular_file(dest_host, candidate):
+            return candidate
+    return None
+
+
+def _previous_version_modulefile(dest_host, module_dir, tool_dir, version):
+    """
+    The modulefile of the most recently installed other version, or None.
+
+    The release directory mtime is the install completion time, so the newest
+    version directory that also has a modulefile is the one a new version
+    inherits its modulefile from.
+    """
+    candidates = []
+    for name in _list_dir(dest_host, module_dir, include_hidden=True):
+        if name in MODULEFILE_TEMPLATE_NAMES or name.startswith('.'):
+            continue
+        if name == version:
+            continue
+        module_file = os.path.join(module_dir, name)
+        if not _path_exists(dest_host, module_file):
+            continue
+        stamp = _mtime(dest_host, os.path.join(tool_dir, name))
+        candidates.append((stamp if stamp is not None else 0, module_file))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[-1][1]
+
+
+def install_module_files(vendor, tool, version, dest_host, group=None, user_modulefile=None):
+    """
+    Install the modulefile for vendor/tool/version.
+
+    The version modulefile is one of:
+      * the file given with --modulefile, installed as a regular file, which
+        leaves the tool's template untouched;
+      * a hard link to the modulefile of the most recently installed version,
+        so a new version keeps using whatever modulefile the previous version
+        was published with;
+      * a hard link to the tool's template, preferring .commonModuleFile over
+        commonModuleFile, or to a template generated here for a tool whose
+        first version is being installed.
+
+    Hard links are used so that removing one version's modulefile never changes
+    another version's content, and so that deleting a version cannot leave a
+    dangling modulefile behind.
+
     Args:
-        dest_host: The host with write access to /tools_vendor (from siteHash)
+        dest_host:     The host with write access to /tools_vendor (from siteHash)
+        group:         Install group for created directories and files
+        user_modulefile: Local path of a modulefile for this version (--modulefile)
     """
     logger.info("Installing module files for %s/%s/%s on %s ..." % (vendor, tool, version, dest_host))
-    
-    # Create vendor/tool directory structure
-    module_dir = "%s/%s/%s" % (module_path, vendor, tool)
+    install_group = group or dest_group
+
+    module_dir = module_dir_path(vendor, tool)
     module_file = "%s/%s" % (module_dir, version)
-    
-    # Determine if we're working locally or remotely (must check actual host, not just domain)
-    is_local = (check_same_host(dest_host) == 0)
-    
-    # Create directory structure if it doesn't exist - use setuid binary through run_command
-    if is_local:
-        mkdir_command = "/usr/bin/mkdir -p %s" % module_dir
-    else:
-        mkdir_command = "/usr/bin/ssh %s /usr/bin/mkdir -p %s" % (dest_host, module_dir)
-    
-    mkdir_status = run_command(mkdir_command)
+
+    if not lib.my_globals.get_pretend():
+        if _path_exists(dest_host, os.path.join(dest, vendor, tool)) and \
+                not _is_directory(dest_host, os.path.join(dest, vendor, tool)):
+            logger.error("Tool path is not a directory: %s/%s/%s" % (dest, vendor, tool))
+            return 1
+
+    # Create <module_path>/<vendor>/<tool>, giving any directory created here
+    # dest_mode and the install ownership.
+    mkdir_status = ensure_install_tree(module_dir, dest_host, install_group)
     if mkdir_status != 0:
-        logger.error("Failed to create module directory: %s" % module_dir)
         return mkdir_status
-    
-    # Check if existing symlink exists before trying to remove it
-    if not lib.my_globals.get_pretend():
-        if is_local:
-            test_command = "/bin/test -f %s" % module_file
-        else:
-            test_command = "/usr/bin/ssh %s /bin/test -f %s" % (dest_host, module_file)
-        
-        test_status = run_command(test_command)
-        if test_status == 0:
-            # File exists, remove it - use setuid binary through run_command  
-            if is_local:
-                rm_command = "/usr/bin/rm -f %s" % module_file
-            else:
-                rm_command = "/usr/bin/ssh %s /usr/bin/rm -f %s" % (dest_host, module_file)
-            
-            rm_status = run_command(rm_command)
-            if rm_status != 0:
-                logger.warning("Failed to remove existing module file: %s" % module_file)
-            else:
-                logger.info("Removed existing module file: %s" % module_file)
-    
-    # Create symlink to commonModuleFile - use setuid binary through run_command
-    if is_local:
-        ln_command = "/usr/bin/ln -sf commonModuleFile %s" % module_file
+
+    if lib.my_globals.get_pretend():
+        logger.info("Pretend mode: would install modulefile %s on %s" % (module_file, dest_host))
+        return 0
+
+    # Remove the existing entry first: a reinstall of a version must not
+    # modify a file other versions may share an inode with.
+    if _path_exists(dest_host, module_file) or _is_symlink(dest_host, module_file):
+        rm_status = _apply(dest_host, "/usr/bin/rm -f %s" % shlex.quote(module_file))
+        if rm_status != 0:
+            logger.warning("Failed to remove existing module file: %s" % module_file)
+
+    if user_modulefile:
+        status = _copy_file(dest_host, user_modulefile, module_file, install_group)
+        if status != 0:
+            return status
+        logger.info("Installed modulefile from %s as %s on %s"
+                    % (user_modulefile, module_file, dest_host))
     else:
-        ln_command = "/usr/bin/ssh %s /usr/bin/ln -sf commonModuleFile %s" % (dest_host, module_file)
-    
-    ln_status = run_command(ln_command)
-    if ln_status != 0:
-        logger.error("Failed to create module symlink: %s" % module_file)
-        return ln_status
-    
-    # Verify the symlink was actually created (skip in pretend mode)
-    if not lib.my_globals.get_pretend():
-        if is_local:
-            verify_command = "/bin/test -L %s" % module_file
+        tool_dir = os.path.join(dest, vendor, tool)
+        target = _previous_version_modulefile(dest_host, module_dir, tool_dir, version)
+        if target:
+            logger.info("Using the modulefile of the previous version: %s" % target)
         else:
-            verify_command = "/usr/bin/ssh %s /bin/test -L %s" % (dest_host, module_file)
-        
-        verify_status = run_command(verify_command)
-        if verify_status != 0:
-            logger.error("Module symlink creation failed - symlink does not exist: %s" % module_file)
-            return verify_status
-        
-        logger.info("Created module symlink: %s -> commonModuleFile" % module_file)
-    
+            target = _resolve_modulefile_template(dest_host, module_dir)
+            if target:
+                logger.info("Using the modulefile template: %s" % target)
+            else:
+                if _write_default_modulefile_template(dest_host, module_dir, vendor, tool,
+                                                      install_group) != 0:
+                    return 1
+                target = os.path.join(module_dir, MODULEFILE_DEFAULT_NAME)
+                logger.info("Using the generated modulefile template: %s" % target)
+
+        # ln follows the source, so when the previous modulefile is a legacy
+        # symlink this links the template it points at and the new version no
+        # longer depends on that other version's entry.
+        ln_status = _apply(dest_host, "/usr/bin/ln -f %s %s" % (
+            shlex.quote(target), shlex.quote(module_file)))
+        if ln_status != 0:
+            logger.error("Failed to link modulefile %s -> %s on %s"
+                         % (module_file, target, dest_host))
+            return ln_status
+        logger.info("Linked modulefile %s -> %s on %s" % (module_file, target, dest_host))
+
+    if not _path_exists(dest_host, module_file):
+        logger.error("Modulefile installation failed - %s does not exist on %s"
+                     % (module_file, dest_host))
+        return 1
+
+    return 0
+
+
+# Files a release may carry in its provenance directory. attach refuses
+# anything else, and never touches .cadinstall.metadata or the release tree.
+ATTACH_ALLOWED_FILES = (
+    "metadata.json",
+    "install.log.zst",
+    "manifest.jsonl.zst",
+    "signature.json",
+)
+ATTACH_DIR_NAME = ".ttconjurer"
+
+
+def attach_metadata(vendor, tool, version, dest_host, dest, src, group=None):
+    """
+    Copy post-install metadata files into an existing release.
+
+    The files are attached under <release>/.ttconjurer/. The directory is only
+    ever added to, never replaced: attach refuses a source directory with
+    unexpected entries, and it never removes or rewrites anything else in the
+    release, so a release that is already published keeps its content hash.
+
+    Args:
+        dest:  The release directory (e.g. /tools_vendor/FOSS/boost/1.89.0).
+        src:   Local directory holding the files to attach.
+        group: Install group for the attached directory and files.
+
+    Returns:
+        0 on success, non-zero on failure.
+    """
+    install_group = group or dest_group
+    pretend = lib.my_globals.get_pretend()
+
+    if not os.path.isdir(src):
+        logger.error("Attach source is not a directory: %s" % src)
+        return 1
+
+    names = sorted(os.listdir(src))
+    if not names:
+        logger.error("Attach source directory is empty: %s" % src)
+        return 1
+
+    for name in names:
+        path = os.path.join(src, name)
+        if name not in ATTACH_ALLOWED_FILES:
+            logger.error("Refusing to attach %s: allowed files are %s"
+                         % (name, ', '.join(ATTACH_ALLOWED_FILES)))
+            return 1
+        if os.path.islink(path) or not os.path.isfile(path):
+            logger.error("Refusing to attach %s: it must be a regular file" % path)
+            return 1
+
+    attach_dir = "%s/%s" % (dest, ATTACH_DIR_NAME)
+    if not pretend and not _is_directory(dest_host, dest):
+        logger.error("Release directory does not exist: %s on %s" % (dest, dest_host))
+        return 1
+
+    logger.info("Attaching %d file(s) from %s to %s on %s"
+                % (len(names), src, attach_dir, dest_host))
+
+    if pretend:
+        for name in names:
+            logger.info("Pretend mode: would attach %s as %s/%s" % (name, attach_dir, name))
+        return 0
+
+    mkdir_status = ensure_install_tree(attach_dir, dest_host, install_group)
+    if mkdir_status != 0:
+        return mkdir_status
+
+    owner_group = shell_owner_group(cadtools_user, install_group)
+    local_dir = src.rstrip('/') + '/'
+    remote_dir = attach_dir + '/'
+    if not _is_same_host(dest_host):
+        remote_dir = "%s:%s" % (dest_host, remote_dir)
+    includes = ' '.join("--include=%s" % shlex.quote(n) for n in names)
+    command = ("/usr/bin/rsync -rptv --chmod=Fa=rX,u+w --chown=%s "
+               "--include='*/' %s --exclude='*' %s %s"
+               % (owner_group, includes, shlex.quote(local_dir), remote_dir))
+    status = run_command(command)
+    if status != 0:
+        logger.error("Failed to attach metadata to %s on %s" % (attach_dir, dest_host))
+        return status
+
+    for name in names:
+        logger.info("Attached %s/%s on %s" % (attach_dir, name, dest_host))
     return 0
 

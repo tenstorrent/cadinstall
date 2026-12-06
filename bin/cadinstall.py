@@ -82,6 +82,12 @@ Examples:
   # Record release details in .cadinstall.metadata
   cadinstall.py install --vendor synopsys --tool vcs --version 2023.12 --src /tmp/vcs_install --comment "triggered by alice; pipeline https://ci.example/job/1; notes https://wiki.example/release"
 
+  # Give this version its own modulefile (later versions inherit it)
+  cadinstall.py install --vendor FOSS --tool boost --version 1.89.0 --src /tmp/boost --modulefile ./commonModuleFile
+
+  # Ship files the default exclusion list drops (for example __pycache__)
+  cadinstall.py install --vendor FOSS --tool python --version 3.12.10 --src /tmp/python --no-default-excludes
+
   # Optional <src>/.cadinstall.post-exec.sh is validated before anything is copied.
   # It is not a shell script. Each line must be one of:
   #   sudo /usr/bin/chown [-R] <user>[:<group>] ./relative/path
@@ -111,6 +117,17 @@ if 'delete' not in disabled_subcommands:
 
   # Dry run of a delete (check if all conditions are met without actually deleting)
   cadinstall.py --pretend delete --vendor synopsys --tool vcs --version 2023.12
+
+  # Non-interactive delete (used by automated publish/rollback)
+  cadinstall.py delete --vendor synopsys --tool vcs --version 2023.12 --yes
+
+  # Delete a version and the symlinks that point at it
+  cadinstall.py delete --vendor synopsys --tool vcs --version 2023.12 --yes --remove-links
+"""
+if 'attach' not in disabled_subcommands:
+    epilog_text += """
+  # Attach post-install metadata files to an existing release
+  cadinstall.py attach --vendor FOSS --tool boost --version 1.89.0 --src /tmp/boost-provenance
 """
 parser = argparse.ArgumentParser(
     description='Install tools from vendors across multiple sites',
@@ -134,6 +151,9 @@ install_parser.add_argument('--sites', type=str, required=False, help='Comma-sep
 install_parser.add_argument('--group', dest="group", default=dest_group, help='The group to own the destination directory, replacing the default from tool_defs (default: %s). Quote names that contain spaces, e.g. --group "domain users"' % dest_group)
 install_parser.add_argument('--skip-modules', dest="skip_modules", action='store_true', help='Skip module file installation (useful when permissions are insufficient)')
 install_parser.add_argument('--comment', dest="comment", required=False, help='Release details recorded in .cadinstall.metadata (e.g. triggering user, pipeline URL, release notes link). Quote the value if it contains spaces')
+install_parser.add_argument('--modulefile', dest="modulefile", required=False, help='Modulefile to install for this version. Later installations of the tool without --modulefile use it as their template. The tool template (commonModuleFile) is left unchanged')
+install_parser.add_argument('--no-default-excludes', dest="no_default_excludes", action='store_true', help='Do not apply etc/rsync_exclude_list.txt when copying the release (for example to keep __pycache__ directories)')
+install_parser.add_argument('--exclude', dest="excludes", action='append', default=[], metavar='PATTERN', help='Additional rsync exclude pattern. Repeat for several patterns')
 
 # --- addlink subcommand (gated by disabled_subcommands in tool_defs.py) ---
 if 'addlink' not in disabled_subcommands:
@@ -153,11 +173,46 @@ if 'delete' not in disabled_subcommands:
     delete_required.add_argument('--tool', '-t', dest="tool", required=True, help='The tool to delete (e.g., vcs, icc2)')
     delete_required.add_argument('--version', '-ver', dest="version", required=True, help='The version of the tool to delete (e.g., 2023.12)')
     delete_parser.add_argument('--sites', type=str, required=False, help='Comma-separated list of sites to delete the tool from. Valid values: aus, yyz. If not specified, deletes from all sites')
+    delete_parser.add_argument('--yes', '-y', dest="yes", action='store_true', help='Skip the interactive DELETE confirmation (for automated publish/rollback)')
+    delete_parser.add_argument('--remove-links', dest="remove_links", action='store_true', help='Remove the symlinks that point at the version being deleted instead of refusing. They are always removed when the version is the last one installed')
 
-args = parser.parse_args()
+# --- attach subcommand (gated by disabled_subcommands in tool_defs.py) ---
+if 'attach' not in disabled_subcommands:
+    attach_parser = subparsers.add_parser('attach', help='Attach post-install metadata files to an existing release')
+    attach_required = attach_parser.add_argument_group('required arguments')
+    attach_required.add_argument('--vendor', dest="vendor", required=True, help='The vendor of the tool (e.g., FOSS)')
+    attach_required.add_argument('--tool', '-t', dest="tool", required=True, help='The tool (e.g., boost)')
+    attach_required.add_argument('--version', '-ver', dest="version", required=True, help='The installed version the files belong to')
+    attach_required.add_argument('--src', dest="src", required=True, help='Directory holding the files to attach (metadata.json, install.log.zst, manifest.jsonl.zst, signature.json)')
+    attach_parser.add_argument('--group', dest="group", default=dest_group, help='The group to own the attached files, replacing the default from tool_defs (default: %s)' % dest_group)
+    attach_parser.add_argument('--sites', type=str, required=False, help='Comma-separated list of sites. Valid values: aus, yyz. If not specified, applies to all sites')
 
-# Check if no subcommand was provided
-if not args.subcommand:
+def _configure_logging(args):
+    """Apply the global switches (-v/-vv/-q/-p/-f) to the logging and globals."""
+    if args.verbose >= 1:
+        logger.setLevel(logging.INFO)
+        lib.my_globals.set_verbose(True)
+    if args.vv or args.verbose >= 2:
+        lib.my_globals.set_vv(True)
+        logger.setLevel(logging.DEBUG)
+    if args.quiet:
+        lib.my_globals.set_quiet(True)
+        lib.my_globals.set_verbose(False)
+        lib.my_globals.set_vv(False)
+        logger.setLevel(logging.ERROR)
+
+    # Set up the pretend switch
+    if args.pretend:
+        lib.my_globals.set_pretend(True)
+    else:
+        lib.my_globals.set_pretend(False)
+
+    if args.force:
+        lib.my_globals.set_force(True)
+
+
+def _require_subcommand(parser):
+    """Print the usage summary when no subcommand was given."""
     print("Error: No subcommand provided.")
     print("\nAvailable subcommands:")
     print("  install    Install a tool from a vendor")
@@ -165,41 +220,35 @@ if not args.subcommand:
         print("  addlink    Create or update a symlink for a previously installed version")
     if 'delete' not in disabled_subcommands:
         print("  delete     Delete a previously installed vendor/tool/version")
+    if 'attach' not in disabled_subcommands:
+        print("  attach     Attach post-install metadata files to an existing release")
     print("\nFor detailed help on a specific subcommand, use:")
     print("  cadinstall.py <subcommand> --help")
     print("\nFor general help, use:")
     print("  cadinstall.py --help")
     parser.print_help()
-    sys.exit(1)
 
-# Set up the logging level
-if args.verbose >= 1:
-    logger.setLevel(logging.INFO)
-    lib.my_globals.set_verbose(True)
-if args.vv or args.verbose >= 2:
-    lib.my_globals.set_vv(True)
-    logger.setLevel(logging.DEBUG)
-if args.quiet:
-    lib.my_globals.set_quiet(True)
-    lib.my_globals.set_verbose(False)
-    lib.my_globals.set_vv(False)
-    logger.setLevel(logging.ERROR)
 
-# Set up the pretend switch
-if args.pretend:
-    lib.my_globals.set_pretend(True)
-else:
-    lib.my_globals.set_pretend(False)
-
-if args.force:
-    lib.my_globals.set_force(True)
-
-# Initialize sitesList - this will be populated in the main() function based on subcommand
+# Initialize sitesList - this will be populated in the function below based on subcommand
 sitesList = []
 
-def main():
-    global sitesList
-    
+def main(argv=None):
+    """
+    Parse the command line and run the requested subcommand.
+
+    Parsing lives inside main() rather than at import time so the modules and
+    the helpers in lib/ can be imported (and unit tested) without a command
+    line.
+    """
+    global sitesList, args
+
+    args = parser.parse_args(argv)
+    _configure_logging(args)
+
+    if not args.subcommand:
+        _require_subcommand(parser)
+        sys.exit(1)
+
     logger.info("User    : %s" % user)
     logger.info("Host    : %s" % host)
     logger.info("Cmdline : %s" % full_command)
@@ -260,11 +309,30 @@ def main():
         if comment:
             logger.info("Install comment: %s" % comment)
 
+        modulefile = args.modulefile if hasattr(args, 'modulefile') and args.modulefile else None
+        excludes = list(args.excludes) if hasattr(args, 'excludes') and args.excludes else []
+        no_default_excludes = bool(getattr(args, 'no_default_excludes', False))
+
         # Validate required arguments
         if not vendor or not tool or not version or not src:
             logger.error("Missing required arguments for install subcommand")
             install_parser.print_help()
             sys.exit(1)
+
+        # A bad --modulefile has to fail here: the release directory is created
+        # during the install, and a copy followed by a modulefile failure would
+        # leave the version half published.
+        if modulefile:
+            if check_modulefile(modulefile) != 0:
+                logger.error("Aborting installation to ALL sites. No changes have been made.")
+                sys.exit(1)
+            logger.info("Modulefile for this version: %s" % os.path.abspath(modulefile))
+            modulefile = os.path.abspath(modulefile)
+
+        if no_default_excludes:
+            logger.info("Default rsync excludes are disabled (--no-default-excludes)")
+        for pattern in excludes:
+            logger.info("Additional rsync exclude: %s" % pattern)
 
         # Validate an optional post-exec script before any other precheck, and
         # before anything is created. A bad script must fail here, not after
@@ -365,7 +433,8 @@ def main():
                     sys.exit(1)
 
                 logger.info("Installing %s to %s ..." %(final_dest,site))
-                install_tool(vendor, tool, version, src, group, dest_host, final_dest)
+                install_tool(vendor, tool, version, src, group, dest_host, final_dest,
+                             excludes=excludes, no_default_excludes=no_default_excludes)
 
                 # install_tool's permission pass rewrites ownership and mode on
                 # the whole tree, so post-exec has to run after that or the
@@ -385,7 +454,9 @@ def main():
 
                 # Install module files unless --skip-modules was specified
                 if not (hasattr(args, 'skip_modules') and args.skip_modules):
-                    module_status = install_module_files(vendor, tool, version, dest_host)
+                    module_status = install_module_files(vendor, tool, version, dest_host,
+                                                         group=group,
+                                                         user_modulefile=modulefile)
                     if module_status != 0:
                         logger.error("Module file installation failed for %s. Use --skip-modules to bypass." % site)
                         sys.exit(1)
@@ -560,21 +631,68 @@ def main():
             final_dest = "%s/%s/%s/%s" % (dest, vendor, tool, version)
 
             logger.info("Deleting %s from %s ..." % (final_dest, site))
-            delete_tool(vendor, tool, version, dest_host, final_dest)
+            delete_tool(vendor, tool, version, dest_host, final_dest,
+                        yes=getattr(args, 'yes', False),
+                        remove_links=getattr(args, 'remove_links', False))
+
+    elif args.subcommand == 'attach':
+        if 'attach' in disabled_subcommands:
+            logger.error("The 'attach' subcommand is currently disabled.")
+            sys.exit(1)
+
+        vendor = args.vendor
+        tool = args.tool
+        version = args.version
+        src = args.src
+
+        path_component_re = re.compile(r'^(?!\.+$)[A-Za-z0-9][A-Za-z0-9._-]*$')
+        for label, value in [('vendor', vendor), ('tool', tool), ('version', version)]:
+            if not value or not path_component_re.match(value):
+                logger.error("Invalid %s value: '%s'. Must be a plain directory name "
+                             "(no slashes, no dots-only, no whitespace)." % (label, value))
+                sys.exit(1)
+
+        if hasattr(args, 'sites') and args.sites:
+            sitesList = args.sites.split(",")
+            invalid_sites = [site for site in sitesList if site not in siteHash]
+            if invalid_sites:
+                valid_sites = ', '.join(sorted(siteHash.keys()))
+                logger.error("Invalid site(s) specified: %s" % ', '.join(invalid_sites))
+                logger.error("Valid sites are: %s" % valid_sites)
+                sys.exit(1)
+        else:
+            command = "/usr/bin/dnsdomainname"
+            process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            domain = process.stdout.read().decode('utf-8').rstrip().split('.')[0]
+            domain = domain[:3]
+
+            for site in siteHash:
+                if site != domain:
+                    sitesList.append(site)
+
+            if domain in siteHash:
+                sitesList.insert(0, domain)
+
+        if check_attach_source(src) != 0:
+            logger.error("Aborting attach to ALL sites. No changes have been made.")
+            sys.exit(1)
+
+        group = args.group if hasattr(args, 'group') and args.group else dest_group
+        for site in sitesList:
+            dest_host = siteHash[site]
+            final_dest = "%s/%s/%s/%s" % (dest, vendor, tool, version)
+            if attach_metadata(vendor, tool, version, dest_host, final_dest, src, group=group) != 0:
+                logger.error("Attach failed on %s." % site)
+                sys.exit(1)
 
     else:
         logger.error("Unknown subcommand: %s" % args.subcommand)
         parser.print_help()
         sys.exit(1)
 
+
 if __name__ == '__main__':
     main()
-
-
-
-
-
-
 
 
 
