@@ -519,10 +519,18 @@ class TestCadinstall(unittest.TestCase):
              patch('lib.install.run_command', return_value=0) as mock_run:
             write_metadata('/tools_vendor/tt/x/1.0', 'remote.host', started, completed_on=started)
 
-        self.assertEqual(mock_run.call_count, 1)
-        self.assertRegex(mock_run.call_args[0][0],
+        commands = [call[0][0] for call in mock_run.call_args_list]
+        rsyncs = [c for c in commands if '/usr/bin/rsync' in c]
+        # One copy, of the file, into the version directory - not a directory
+        # tree, which is what the initial write stages.
+        self.assertEqual(len(rsyncs), 1)
+        self.assertRegex(rsyncs[0],
                          r'^/usr/bin/rsync -avp \S+/1\.0/\.cadinstall\.metadata '
                          r'remote\.host:/tools_vendor/tt/x/1\.0/\.cadinstall\.metadata$')
+        # Any other call is the staged file being handed to the installer account.
+        for command in commands:
+            if command not in rsyncs:
+                self.assertIn('/usr/bin/chown', command)
         mock_ensure.assert_not_called()
         mock_tree.assert_not_called()
 
@@ -532,14 +540,21 @@ class TestCadinstall(unittest.TestCase):
         from lib.install import check_tmpdir_access
 
         with tempfile.TemporaryDirectory() as shared_tmp, \
-             patch('lib.install.tempfile.gettempdir', return_value=shared_tmp):
+             patch('lib.install.tempfile.gettempdir', return_value=shared_tmp), \
+             patch('lib.install.run_command', return_value=0) as mock_chown:
             with patch('lib.install.run_command_with_output', return_value=(0, '')) as mock_run:
                 self.assertTrue(check_tmpdir_access())
             command = mock_run.call_args[0][0]
             self.assertTrue(command.startswith('/bin/test -r %s/.cadinstall.probe.' % shared_tmp))
             self.assertTrue(mock_run.call_args[1]['force_run'])
+            # The probe is handed to the installer account, owner-only, so it
+            # exercises the access the copy that follows will have.
+            chowns = [call[0][0] for call in mock_chown.call_args_list]
+            self.assertTrue(chowns)
+            self.assertTrue(all('/usr/bin/chown' in c for c in chowns))
 
-            with patch('lib.install.run_command_with_output', return_value=(1, '')), \
+            with patch('lib.install.run_command', return_value=0), \
+                 patch('lib.install.run_command_with_output', return_value=(1, '')), \
                  patch('lib.install.logger') as mock_logger:
                 self.assertFalse(check_tmpdir_access())
             errors = ' '.join(call[0][0] for call in mock_logger.error.call_args_list)

@@ -80,6 +80,15 @@ sudo chmod 755 ../bin/.sudo
 sudo chmod u+s ../bin/.sudo
 ```
 
+## Staged files
+
+An install stages small files (`.cadinstall.metadata`, a generated modulefile
+template) in `TMPDIR` and copies them to the publish host as the install
+account. The staging copies are created owner-only (`0700`/`0600`) and handed to
+the install account, so no group or other permission is needed while the file
+exists locally. The installed copy carries the permissions it actually needs:
+`0644` for a modulefile, which every user that loads it must be able to read.
+
 ## Publishing metadata
 
 `attach` copies post-install metadata files (`metadata.json`, `install.log.zst`,

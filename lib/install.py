@@ -456,9 +456,9 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None,
     # a sandboxed caller with a private /tmp can point it at storage both can see.
     #
     # The staging tree is written by this process and read only by the copy that
-    # follows, so it stays owner-only apart from what the listener has to reach:
-    # the metadata file is 0600 and its directory only has to be traversable by
-    # cadtools, which is told the exact path it reads.
+    # follows, so it stays owner-only: the directories and the metadata file are
+    # created 0700/0600 and then given to cadtools, which is the account that
+    # reads them. No group or other permission is needed at any point.
     stage = tempfile.mkdtemp(prefix="%s.%s.%d." % (metadata, user, pid), dir=tempfile.gettempdir())
     try:
         stage_version = os.path.join(stage, os.path.basename(dest.rstrip("/")))
@@ -468,12 +468,14 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None,
         with os.fdopen(fd, 'w') as f:
             for line in _build_metadata_lines(user, started_on, completed_on, comment=comment):
                 f.write(line)
-        # The copy runs as cadtools, which has to traverse the staging tree and
-        # read the file; nothing needs to list the directory. Symbolic modes are
-        # used so the intent (traverse, then read) is what the code states.
-        os.chmod(stage, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
-        os.chmod(stage_version, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
-        os.chmod(tmp_metadata, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+        if completed_on is None:
+            # The initial write stages a directory tree, so the copy has to
+            # traverse it; hand the whole tree to the installer account.
+            _give_staged_file_to_installer(stage, tmp_metadata, install_group, [stage_version])
+        else:
+            # The completion write is one small file inside an existing release
+            # directory, so only the file itself is handed over.
+            _give_staged_file_to_installer(stage, tmp_metadata, install_group)
 
         if completed_on is None:
             # rsync will not create missing parents, so make sure the tool
@@ -534,11 +536,13 @@ def check_tmpdir_access():
     fd, probe = tempfile.mkstemp(
         prefix=".cadinstall.probe.%s.%d." % (getpass.getuser(), os.getpid()), dir=tmpdir)
     try:
-        # mkstemp creates the probe owner-only; it only has to be readable by
-        # cadtools, so read permission is added for group and other and no more.
+        # mkstemp creates the probe owner-only. It is handed to cadtools instead
+        # of being made group/other readable, so the probe tests exactly the
+        # access the copy that follows will have (its own directory, never TMPDIR
+        # itself, is chowned).
         with os.fdopen(fd, 'w') as f:
             f.write("cadinstall TMPDIR probe\n")
-        os.chmod(probe, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+        _hand_file_to_installer(probe, dest_group)
         status, _ = run_command_with_output("/bin/test -r %s" % probe, log_stderr=False, force_run=True)
     finally:
         os.remove(probe)
@@ -1148,11 +1152,12 @@ def _write_default_modulefile_template(dest_host, module_dir, vendor, tool, grou
     """
     Create <module_dir>/.commonModuleFile for a tool that has no template yet.
 
-    The template is staged in TMPDIR because rsync copies it as cadtools. It is
-    created owner-only and widened to its final mode after it is complete, so a
-    reader never sees a half-written file. 0644 is deliberate: a modulefile has
-    to be readable by every user that loads it. It is written with O_EXCL so an
-    existing file is never adopted.
+    The template is staged in TMPDIR because rsync copies it as cadtools. Rather
+    than widening it so cadtools can read it, the staged copy is given to
+    cadtools outright and left owner-only: nothing outside the install account
+    ever has a reason to read the staging copy, and the installed modulefile it
+    is copied to carries the permissions a modulefile needs. It is created with
+    O_EXCL so an existing file is never adopted.
     """
     template = os.path.join(module_dir, MODULEFILE_DEFAULT_NAME)
     logger.info("No modulefile template for %s/%s; creating %s on %s"
@@ -1165,12 +1170,48 @@ def _write_default_modulefile_template(dest_host, module_dir, vendor, tool, grou
         fd = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as handle:
             handle.write(default_modulefile_text(vendor, tool))
-        # cadtools traverses the directory to the one file it is told to read.
-        os.chmod(stage, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
-        os.chmod(local, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+        _give_staged_file_to_installer(stage, local, group)
         return _copy_file(dest_host, local, template, group)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def _hand_file_to_installer(path, group):
+    """Give one file to the install account and leave it owner-only."""
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    _chown_to_installer(path, group)
+
+
+def _chown_to_installer(path, group):
+    """chown -h one path to the install account through the local executor."""
+    owner_group = shell_owner_group(cadtools_user, group)
+    status = run_command("/usr/bin/chown -h %s %s" % (owner_group, shlex.quote(path)))
+    if status != 0:
+        logger.warning("Could not give %s to %s; the copy may not be able to read it"
+                       % (path, owner_group))
+
+
+def _give_staged_file_to_installer(stage, local_path, group, extra_dirs=()):
+    """
+    Hand a staged directory tree to the account that copies it, owner-only.
+
+    cadtools has to read the staging directory and the file in it, but not
+    because of anyone else: the simplest way to express that is to make
+    cadtools the owner, which leaves the mode at 0700/0600 with no group or
+    other permission at all.
+
+    Only paths this process created may be passed here: the caller owns stage,
+    so chowning it cannot disturb a shared directory.
+
+    The staging directory is always local (this process's TMPDIR), so the chown
+    runs through the local executor rather than over the destination host.
+    """
+    os.chmod(stage, stat.S_IRWXU)
+    os.chmod(local_path, stat.S_IRUSR | stat.S_IWUSR)
+    for directory in extra_dirs:
+        os.chmod(directory, stat.S_IRWXU)
+    for path in (stage, local_path, *extra_dirs):
+        _chown_to_installer(path, group)
 
 
 def _resolve_modulefile_template(dest_host, module_dir):
