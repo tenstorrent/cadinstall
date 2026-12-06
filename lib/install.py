@@ -469,10 +469,11 @@ def write_metadata(dest, dest_host, started_on, completed_on=None, comment=None,
             for line in _build_metadata_lines(user, started_on, completed_on, comment=comment):
                 f.write(line)
         # The copy runs as cadtools, which has to traverse the staging tree and
-        # read the file; nothing needs to list the directory.
-        os.chmod(stage, 0o711)
-        os.chmod(stage_version, 0o711)
-        os.chmod(tmp_metadata, 0o644)
+        # read the file; nothing needs to list the directory. Symbolic modes are
+        # used so the intent (traverse, then read) is what the code states.
+        os.chmod(stage, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
+        os.chmod(stage_version, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
+        os.chmod(tmp_metadata, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
 
         if completed_on is None:
             # rsync will not create missing parents, so make sure the tool
@@ -533,11 +534,11 @@ def check_tmpdir_access():
     fd, probe = tempfile.mkstemp(
         prefix=".cadinstall.probe.%s.%d." % (getpass.getuser(), os.getpid()), dir=tmpdir)
     try:
-        # mkstemp already creates the probe 0600; it only has to be readable by
-        # cadtools, so it is widened to 0644 and no further.
+        # mkstemp creates the probe owner-only; it only has to be readable by
+        # cadtools, so read permission is added for group and other and no more.
         with os.fdopen(fd, 'w') as f:
             f.write("cadinstall TMPDIR probe\n")
-        os.chmod(probe, 0o644)
+        os.chmod(probe, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
         status, _ = run_command_with_output("/bin/test -r %s" % probe, log_stderr=False, force_run=True)
     finally:
         os.remove(probe)
@@ -1165,8 +1166,8 @@ def _write_default_modulefile_template(dest_host, module_dir, vendor, tool, grou
         with os.fdopen(fd, 'w') as handle:
             handle.write(default_modulefile_text(vendor, tool))
         # cadtools traverses the directory to the one file it is told to read.
-        os.chmod(stage, 0o711)
-        os.chmod(local, 0o644)
+        os.chmod(stage, stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH)
+        os.chmod(local, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
         return _copy_file(dest_host, local, template, group)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
