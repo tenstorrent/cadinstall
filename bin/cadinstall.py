@@ -111,6 +111,9 @@ if 'delete' not in disabled_subcommands:
 
   # Dry run of a delete (check if all conditions are met without actually deleting)
   cadinstall.py --pretend delete --vendor synopsys --tool vcs --version 2023.12
+
+  # Delete a version together with the symlinks (latest, stable, ...) that point at it
+  cadinstall.py delete --vendor synopsys --tool vcs --version 2023.12 --remove-links
 """
 parser = argparse.ArgumentParser(
     description='Install tools from vendors across multiple sites',
@@ -153,6 +156,7 @@ if 'delete' not in disabled_subcommands:
     delete_required.add_argument('--tool', '-t', dest="tool", required=True, help='The tool to delete (e.g., vcs, icc2)')
     delete_required.add_argument('--version', '-ver', dest="version", required=True, help='The version of the tool to delete (e.g., 2023.12)')
     delete_parser.add_argument('--sites', type=str, required=False, help='Comma-separated list of sites to delete the tool from. Valid values: aus, yyz. If not specified, deletes from all sites')
+    delete_parser.add_argument('--remove-links', dest="remove_links", action='store_true', help='Remove the symlinks in the tool directory that point at the version instead of refusing to delete it. They are always removed when the version is the last one installed')
 
 args = parser.parse_args()
 
@@ -555,12 +559,9 @@ def main():
             if domain in siteHash:
                 sitesList.insert(0, domain)
 
-        for site in sitesList:
-            dest_host = siteHash[site]
-            final_dest = "%s/%s/%s/%s" % (dest, vendor, tool, version)
-
-            logger.info("Deleting %s from %s ..." % (final_dest, site))
-            delete_tool(vendor, tool, version, dest_host, final_dest)
+        final_dest = "%s/%s/%s/%s" % (dest, vendor, tool, version)
+        targets = [(site, siteHash[site], final_dest) for site in sitesList]
+        delete_from_sites(vendor, tool, version, targets, remove_links=args.remove_links)
 
     else:
         logger.error("Unknown subcommand: %s" % args.subcommand)
