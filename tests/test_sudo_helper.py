@@ -19,6 +19,7 @@ import getpass
 import grp
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -76,7 +77,8 @@ class HelperTestCase(unittest.TestCase):
         cls.dry = _build(os.path.join(cls.tmp, 'dry'), '-DCADINSTALL_SUDO_DRY_RUN')
         cls.live_root = os.path.join(cls.tmp, 'root')
         os.mkdir(cls.live_root)
-        cls.live = _build(os.path.join(cls.tmp, 'live'), '-DMANAGED_ROOT="%s"' % cls.live_root)
+        cls.live = _build(os.path.join(cls.tmp, 'live'), '-DMANAGED_ROOT="%s"' % cls.live_root,
+                          '-DINSTALL_OWNER="%s"' % getpass.getuser())
         cls.no_post_exec = _build(os.path.join(cls.tmp, 'nopx'), '-DCADINSTALL_SUDO_DRY_RUN',
                                   '-DCADINSTALL_SUDO_NO_POST_EXEC')
 
@@ -202,6 +204,29 @@ class TestCadinstallCommandsAreAccepted(HelperTestCase):
             self.assertTrue(any('/usr/bin/ln -sfn .commonModuleFile' in command
                                 for command, _ in calls))
 
+    def test_first_install_commands(self):
+        """A brand-new vendor/tool: every directory is missing and there is no template."""
+        started = datetime.now().astimezone()
+        for same_host in (False, True):
+            with patch.object(lib.install, '_directory_exists', return_value=False), \
+                    patch.object(lib.install, 'find_modulefile_template', return_value=None):
+                with self.through_helper(same_host=same_host) as calls:
+                    self.assertEqual(lib.install.write_metadata(RELEASE, HOST, started,
+                                                                group='domain users'), 0)
+                    self.assertEqual(lib.install.install_module_files(
+                        'FOSS', 'demo', '1.0', HOST, group='domain users'), 0)
+            self.assert_all_accepted(calls, at_least=14)
+            commands = [command for command, _ in calls]
+            for directory in (ROOT + '/FOSS', ROOT + '/FOSS/demo',
+                              MODULES + '/FOSS', MODULES + '/FOSS/demo'):
+                ends_here = re.escape(directory) + r"(?![\w/])"
+                for operation in ('/usr/bin/chmod 2755 ', '/usr/bin/chown -h '):
+                    self.assertTrue(any(operation in c and re.search(ends_here, c)
+                                        for c in commands), operation + directory)
+            self.assertTrue(any('/usr/bin/rsync -avp' in c and '.commonModuleFile' in c
+                                for c in commands))
+            self.assertTrue(any('/bin/test -e ' + MODULES + '/FOSS/demo/1.0' in c for c in commands))
+
     def test_precheck_queries(self):
         with self.through_helper() as calls:
             lib.utils.get_available_space(ROOT + '/FOSS', HOST)
@@ -291,6 +316,15 @@ class TestWhatTheHelperRuns(HelperTestCase):
         self.assertEqual(argv, ['/usr/bin/find', RELEASE, '-type', 'd', '-exec',
                                 '/usr/bin/chmod', '2755', '{}', '+'])
 
+    def test_template_copy_never_overwrites(self):
+        staged = os.path.join(tempfile.mkdtemp(prefix='stage.', dir=self.tmp), '.commonModuleFile')
+        with open(staged, 'w') as handle:
+            handle.write('#%Module1.0\n')
+        template = MODULES + '/FOSS/demo/.commonModuleFile'
+        _, argv = self.allowed(RSYNC, '-avp', staged, '%s:%s' % (HOST, template))
+        self.assertEqual(argv[:3], [RSYNC, '-avp', '--ignore-existing'])
+        self.assertEqual(argv[-1], '%s:%s' % (HOST, template))
+
     def test_release_copy_is_rebuilt_with_fixed_options(self):
         cwd, argv = self.allowed(
             RSYNC, '-av', '--chmod=a=rX,u+w,Dg+s', '--exclude-from=' + EXCLUDE_LIST,
@@ -377,6 +411,7 @@ class TestAbuseIsRefused(HelperTestCase):
             '/usr/bin/sudo -n /usr/bin/chown -h root:root:x %s' % RELEASE,
             '/usr/bin/sudo -n /usr/bin/chown -h --reference=/bin/sh %s' % RELEASE,
             '/usr/bin/sudo -u root -n /usr/bin/chmod 755 %s' % RELEASE,
+            ' '.join(quote(word) for word in good[:4] + [MODULES] + good[5:]),
         ]
         for case in cases:
             with self.subTest(case=case):
@@ -470,6 +505,60 @@ class TestAbuseIsRefused(HelperTestCase):
         for case in cases:
             with self.subTest(case=case):
                 self.refused(*case)
+
+    def test_first_install_rules_are_narrow(self):
+        staged = os.path.join(tempfile.mkdtemp(prefix='stage.', dir=self.tmp), '.commonModuleFile')
+        with open(staged, 'w') as handle:
+            handle.write('#%Module1.0\n')
+        template = MODULES + '/FOSS/demo/.commonModuleFile'
+        cases = [
+            ('/usr/bin/chmod', '755', ROOT + '/FOSS'),                  # only 2755
+            ('/usr/bin/chmod', '0700', ROOT + '/FOSS/demo'),
+            ('/usr/bin/chmod', '2755', ROOT),
+            ('/usr/bin/chmod', '2755', ROOT + '/tt'),                   # leads to the module root
+            ('/usr/bin/chmod', '2755', ROOT + '/tt/Modules'),
+            ('/usr/bin/chmod', '2755', MODULES + '/FOSS/demo/1.0'),
+            ('/usr/bin/chmod', '2755', template),
+            ('/usr/bin/chown', 'cadtools:cadtools', ROOT + '/FOSS'),   # no -h
+            ('/usr/bin/chown', '-h', 'someone:cadtools', ROOT + '/FOSS'),   # only cadtools
+            ('/usr/bin/chown', '-h', 'someone:cadtools', template),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', ROOT),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', ROOT + '/tt'),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', RELEASE),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', MODULES + '/FOSS/demo/1.0'),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', '/etc'),
+            ('/usr/bin/chown', '-h', '--reference=/bin/sh', ROOT + '/FOSS'),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', ROOT + '/FOSS', ROOT + '/x'),
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/1.0'),         # not the template
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/commonModuleFile'),
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/'),
+            (RSYNC, '-avp', '/etc/passwd', template),                   # not the caller's staging
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.refused(*case)
+
+    def test_the_modules_install_is_not_a_release(self):
+        home = ROOT + '/tt/Modules'
+        cases = [
+            ('/usr/bin/rm', '-rf', MODULES),
+            ('/usr/bin/rm', '-rf', home + '/init'),
+            ('/usr/bin/chown', '-R', 'cadtools:cadtools', MODULES),
+            ('/usr/bin/chmod', '2755', MODULES),
+            ('/usr/bin/chmod', '2755', home),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', home),
+            ('/usr/bin/mkdir', '-p', home + '/bin'),
+            ('/usr/bin/ln', '-sfT', './modulefiles', home + '/latest'),
+            (SSH, HOST, '/usr/bin/rm -rf ' + MODULES),
+            self._rsync_copy(dest=MODULES + '/'),
+            self._rsync_copy(dest='%s:%s/' % (HOST, home + '/lib')),
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.refused(*case)
+        for release in (ROOT + '/tt/Modules-old/1.0', ROOT + '/tt/other/1.0'):
+            self.allowed('/usr/bin/rm', '-rf', release)
+        self.allowed('/usr/bin/chmod', '2755', ROOT + '/tt/Modules-old')
 
     def test_too_many_arguments_is_refused_not_a_crash(self):
         for count in (64, 501, 2000):
@@ -568,6 +657,34 @@ class TestOnDisk(HelperTestCase):
         self.live_ok('/usr/bin/rm', '-rf', self.release)
         self.assertFalse(os.path.lexists(link))
         self.assertFalse(os.path.exists(self.release))
+
+    def test_first_install_tree_and_template(self):
+        vendor = os.path.join(self.live_root, 'V' + self._testMethodName)
+        module_vendor = os.path.join(self.live_root, 'tt', 'Modules', 'modulefiles',
+                                     os.path.basename(vendor))
+        owner = '%s:%s' % (self.user, self.group)
+        for directory in (os.path.join(vendor, 'demo'), os.path.join(module_vendor, 'demo')):
+            self.live_ok('/usr/bin/mkdir', '-p', directory, preexec_fn=lambda: os.umask(0o002))
+            for created in (os.path.dirname(directory), directory):
+                self.live_ok('/usr/bin/chown', '-h', owner, created)
+                self.live_ok('/usr/bin/chmod', '2755', created)
+                self.assertEqual(stat.S_IMODE(os.stat(created).st_mode), 0o2755)
+
+        staged = os.path.join(self.stage, '.commonModuleFile')
+        with open(staged, 'w') as handle:
+            handle.write("generated\n")
+        os.chmod(staged, 0o644)
+        template = os.path.join(module_vendor, 'demo', '.commonModuleFile')
+        self.live_ok(RSYNC, '-avp', staged, template)
+        self.live_ok('/usr/bin/chown', '-h', owner, template)
+        self.assertEqual(stat.S_IMODE(os.stat(template).st_mode), 0o644)
+
+        # A second copy never replaces a template that is already there.
+        with open(staged, 'w') as handle:
+            handle.write("replacement\n")
+        self.live_ok(RSYNC, '-avp', staged, template)
+        with open(template) as handle:
+            self.assertEqual(handle.read(), "generated\n")
 
     def test_exit_status_of_the_command_is_passed_through(self):
         missing = os.path.join(self.live_root, 'FOSS', 'demo', 'missing')

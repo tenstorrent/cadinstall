@@ -42,9 +42,22 @@
 #define MANAGED_ROOT "/tools_vendor"
 #endif
 
+/*
+ * The Environment Modules install. It sits where a <vendor>/<tool> would, but
+ * holds no releases, so release rules never apply inside it.
+ */
+#ifndef MODULES_HOME
+#define MODULES_HOME MANAGED_ROOT "/tt/Modules"
+#endif
+
 /* Where module files are linked (module_path in lib/tool_defs.py). */
 #ifndef MODULE_ROOT
-#define MODULE_ROOT MANAGED_ROOT "/tt/Modules/modulefiles"
+#define MODULE_ROOT MODULES_HOME "/modulefiles"
+#endif
+
+/* The only user a first install may give vendor, tool and template paths to (cadtools_user). */
+#ifndef INSTALL_OWNER
+#define INSTALL_OWNER "cadtools"
 #endif
 
 /* Hosts ssh and rsync may contact: the values of siteHash, comma separated. */
@@ -232,10 +245,18 @@ static int depth_under(const char *root, const char *path)
     return depth;
 }
 
+static int in_modules_home(const char *p) { return depth_under(MODULES_HOME, p) >= 0; }
+
+/* depth_under(MANAGED_ROOT, p), but -1 inside MODULES_HOME */
+static int release_tree_depth(const char *p)
+{
+    return in_modules_home(p) ? -1 : depth_under(MANAGED_ROOT, p);
+}
+
 /* <root>/<vendor>/<tool>/<version>: a release directory or a link beside it. */
-static int is_release(const char *p)     { return depth_under(MANAGED_ROOT, p) == 3; }
+static int is_release(const char *p)     { return release_tree_depth(p) == 3; }
 /* <root>/<vendor>/<tool> */
-static int is_tool_dir(const char *p)    { return depth_under(MANAGED_ROOT, p) == 2; }
+static int is_tool_dir(const char *p)    { return release_tree_depth(p) == 2; }
 /* the managed root or anything below it */
 static int is_managed(const char *p)     { return depth_under(MANAGED_ROOT, p) >= 0; }
 /* <module root>/<vendor>/<tool> and <module root>/<vendor>/<tool>/<version> */
@@ -246,7 +267,7 @@ static int is_metadata_file(const char *p)
 {
     const char *slash = strrchr(p, '/');
 
-    return depth_under(MANAGED_ROOT, p) == 4 && slash != NULL && streq(slash + 1, METADATA_NAME);
+    return release_tree_depth(p) == 4 && slash != NULL && streq(slash + 1, METADATA_NAME);
 }
 
 static int valid_octal(const char *s)
@@ -337,6 +358,36 @@ static int path_within(const char *path, const char *dir)
     if (streq(dir, "/"))
         return 1;
     return strncmp(path, dir, len) == 0 && (path[len] == '\0' || path[len] == '/');
+}
+
+/* The mode a first install gives the directories it creates (dest_mode in lib/tool_defs.py). */
+#define INSTALL_DIR_MODE "2755"
+
+/* The modulefile template a first install generates. */
+#define MODULE_TEMPLATE_NAME ".commonModuleFile"
+
+/*
+ * A directory a first install may create above a release: <vendor> or
+ * <vendor>/<tool> in the release tree or in the module tree. The directories
+ * leading to the module root (<root>/tt, MODULES_HOME) look like vendor and
+ * tool directories by depth but are not.
+ */
+static int is_install_parent(const char *p)
+{
+    int release_depth = release_tree_depth(p);
+    int module_depth = depth_under(MODULE_ROOT, p);
+
+    if (module_depth == 1 || module_depth == 2)
+        return 1;
+    return (release_depth == 1 || release_depth == 2) && !path_within(MODULE_ROOT, p);
+}
+
+/* <module root>/<vendor>/<tool>/.commonModuleFile */
+static int is_module_template(const char *p)
+{
+    const char *slash = strrchr(p, '/');
+
+    return is_module_file(p) && slash != NULL && streq(slash + 1, MODULE_TEMPLATE_NAME);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -521,7 +572,11 @@ static void v_mkdir(const char **w, size_t n, int where, struct vec *o)
     push_all(w, n, o);
 }
 
-/* chmod <mode> <release dir>   |   chmod -R a=rX,u+w <release dir> */
+/*
+ * chmod <mode> <release dir>
+ * chmod -R a=rX,u+w <release dir>
+ * chmod 2755 <vendor or tool dir, release tree or module tree>    first install
+ */
 static void v_chmod(const char **w, size_t n, int where, struct vec *o)
 {
     const char *path;
@@ -531,26 +586,47 @@ static void v_chmod(const char **w, size_t n, int where, struct vec *o)
         if (!valid_dir_mode(w[1]))
             deny("chmod mode must be octal without setuid, sticky or group/other write: %s", w[1]);
         path = w[2];
+        if (!is_release(path)) {
+            if (!is_install_parent(path))
+                deny("chmod path must be %s/<vendor>/<tool>/<version>, or a <vendor> or "
+                     "<vendor>/<tool> directory under %s or %s: %s",
+                     MANAGED_ROOT, MANAGED_ROOT, MODULE_ROOT, path);
+            if (!streq(w[1], INSTALL_DIR_MODE))
+                deny("chmod mode for a vendor or tool directory must be %s: %s",
+                     INSTALL_DIR_MODE, w[1]);
+        }
     } else if (n == 4 && streq(w[1], "-R") && streq(w[2], "a=rX,u+w")) {
         path = w[3];
+        if (!is_release(path))
+            deny("chmod path must be %s/<vendor>/<tool>/<version>: %s", MANAGED_ROOT, path);
     } else {
         deny("chmod must be: chmod <octal mode> <path>  or  chmod -R a=rX,u+w <path>");
     }
-    if (!is_release(path))
-        deny("chmod path must be %s/<vendor>/<tool>/<version>: %s", MANAGED_ROOT, path);
     push_all(w, n, o);
 }
 
-/* chown -R <user>:<group> <release dir> */
+/*
+ * chown -R <user>:<group> <release dir>
+ * chown -h INSTALL_OWNER:<group> <vendor or tool dir | module template>  first install
+ */
 static void v_chown(const char **w, size_t n, int where, struct vec *o)
 {
     (void)where;
-    if (n != 4 || !streq(w[1], "-R"))
-        deny("chown must be: chown -R <user>:<group> <path>");
+    if (n != 4 || (!streq(w[1], "-R") && !streq(w[1], "-h")))
+        deny("chown must be: chown -R <user>:<group> <path>  or  chown -h <user>:<group> <path>");
     if (!valid_install_owner(w[2]))
         deny("chown owner must be <user>:<group>: %s", w[2]);
-    if (!is_release(w[3]))
-        deny("chown path must be %s/<vendor>/<tool>/<version>: %s", MANAGED_ROOT, w[3]);
+    if (streq(w[1], "-R")) {
+        if (!is_release(w[3]))
+            deny("chown -R path must be %s/<vendor>/<tool>/<version>: %s", MANAGED_ROOT, w[3]);
+    } else {
+        if (strncmp(w[2], INSTALL_OWNER ":", strlen(INSTALL_OWNER ":")) != 0)
+            deny("chown -h owner must be %s:<group>: %s", INSTALL_OWNER, w[2]);
+        if (!is_install_parent(w[3]) && !is_module_template(w[3]))
+            deny("chown -h path must be a <vendor> or <vendor>/<tool> directory under %s or %s, "
+                 "or %s/<vendor>/<tool>/%s: %s",
+                 MANAGED_ROOT, MODULE_ROOT, MODULE_ROOT, MODULE_TEMPLATE_NAME, w[3]);
+    }
     push_all(w, n, o);
 }
 
@@ -724,7 +800,7 @@ static void v_readlink(const char **w, size_t n, int where, struct vec *o)
 /* A release directory or anything inside one. */
 static int is_in_release(const char *p)
 {
-    return depth_under(MANAGED_ROOT, p) >= 3;
+    return release_tree_depth(p) >= 3;
 }
 
 /* ./ or ./a/b with post-exec's component rule (globs allowed, no leading dot). */
@@ -1112,6 +1188,8 @@ static const char *checked_rsync_path(const char *value, const struct rsync_dest
  *        the first metadata file, which also creates the release directory
  *   -avp <stage>/<version>/.cadinstall.metadata [host:]<release>/.cadinstall.metadata
  *        the completion metadata file
+ *   -avp <stage>/.commonModuleFile [host:]<module root>/<vendor>/<tool>/.commonModuleFile
+ *        the template generated on a first install (never overwrites one)
  *
  * Anything else (-e, --files-from, a second source, a remote source, ...) is
  * refused. rsync is always told to strip setuid/setgid from files.
@@ -1188,11 +1266,15 @@ static void v_rsync(const char **w, size_t n, int where, struct vec *o)
     } else if (streq(w[1], "-avp")) {
         if (chmod_opt || exclude_opt || chown_opt || rsync_path)
             deny("rsync -avp takes no other options");
-        if (dest.trailing_slash || !is_metadata_file(dest.path))
-            deny("rsync destination must be %s/<vendor>/<tool>/<version>/%s: %s", MANAGED_ROOT,
-                 METADATA_NAME, w[i + 1]);
+        if (dest.trailing_slash || (!is_metadata_file(dest.path) && !is_module_template(dest.path)))
+            deny("rsync destination must be %s/<vendor>/<tool>/<version>/%s or "
+                 "%s/<vendor>/<tool>/%s: %s", MANAGED_ROOT, METADATA_NAME,
+                 MODULE_ROOT, MODULE_TEMPLATE_NAME, w[i + 1]);
 
         push(o, "-avp");
+        /* A generated template only fills a gap; an existing one is never replaced. */
+        if (is_module_template(dest.path))
+            push(o, "--ignore-existing");
         push(o, "--no-links");
         push(o, "--no-devices");
         push(o, "--no-specials");

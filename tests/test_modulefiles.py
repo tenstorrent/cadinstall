@@ -103,9 +103,11 @@ class TestModulefileTemplate(unittest.TestCase):
         self.template("commonModuleFile")
         self.assertEqual(self.install(), "commonModuleFile")
 
-    def test_no_template_keeps_linking_commonModuleFile(self):
+    def test_no_template_generates_the_dot_template(self):
         self.assertIsNone(find_modulefile_template(self.module_dir, "localhost"))
-        self.assertEqual(self.install(), "commonModuleFile")
+        with patch.object(lib.install, 'write_modulefile_template',
+                          side_effect=lambda *args: self.template(".commonModuleFile") or 0):
+            self.assertEqual(self.install(), ".commonModuleFile")
 
     def test_lookup_runs_in_pretend_mode(self):
         self.template(".commonModuleFile")
