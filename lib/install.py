@@ -363,9 +363,194 @@ def check_tmpdir_access():
     logger.info("TMPDIR check passed - %s can read files in %s" % (cadtools_user, tmpdir))
     return True
 
-def delete_tool(vendor, tool, version, dest_host, dest):
+
+# Modulefile templates shared by every version of a tool. They are never
+# removed or re-pointed by delete.
+MODULEFILE_TEMPLATE_NAMES = ("commonModuleFile", ".commonModuleFile")
+
+
+def module_dir_path(vendor, tool):
+    """The modulefile directory for vendor/tool, e.g. <module_path>/FOSS/boost."""
+    return "%s/%s/%s" % (module_path, vendor, tool)
+
+
+def _on_host(dest_host, command):
+    """command as it has to be run for dest_host: as is locally, through ssh otherwise."""
+    if check_same_host(dest_host) == 0:
+        return command
+    # The remote shell parses the command again, so it travels as one quoted word.
+    return "/usr/bin/ssh %s %s" % (dest_host, shlex.quote(command))
+
+
+def list_directory_entries(path, dest_host):
     """
-    Delete a previously installed vendor/tool/version from the specified destination.
+    The entries of path as {name: (type, link_target)}, or None if it cannot be read.
+
+    type is find's %y: 'd' directory, 'l' symlink, 'f' regular file. link_target
+    is the raw symlink target ('' for anything else). One find call lists the
+    whole directory, so a remote directory costs a single ssh round trip.
+    """
+    command = "/usr/bin/find %s -mindepth 1 -maxdepth 1 -printf %s" % (
+        shlex.quote(path), shlex.quote("%y\\t%f\\t%l\\n"))
+    status, output = run_command_with_output(_on_host(dest_host, command),
+                                             log_stdout=False, force_run=True)
+    if status != 0:
+        return None
+    entries = {}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3:
+            continue
+        entry_type, name, target = fields
+        entries[name] = (entry_type, target)
+    return entries
+
+
+def _directory_exists(path, dest_host):
+    status, _ = run_command_with_output(_on_host(dest_host, "/bin/test -d %s" % shlex.quote(path)),
+                                        log_stdout=False, log_stderr=False, force_run=True)
+    return status == 0
+
+
+def symlink_resolves_into(directory, entries, name, target_path):
+    """
+    True when the symlink name in directory resolves to target_path or into it.
+
+    Links are followed through other symlinks in the same directory, so
+    current -> latest -> 1.0 counts as pointing at 1.0. Targets may be relative
+    (1.0, ./1.0, 1.0/) or absolute.
+    """
+    target_path = os.path.normpath(target_path)
+    seen = set()
+    current = name
+    while current in entries and entries[current][0] == 'l' and current not in seen:
+        seen.add(current)
+        resolved = os.path.normpath(os.path.join(directory, entries[current][1]))
+        if resolved == target_path or resolved.startswith(target_path + "/"):
+            return True
+        if os.path.dirname(resolved) != directory:
+            return False
+        current = os.path.basename(resolved)
+    return False
+
+
+def links_to_version(tool_dir, entries, version):
+    """Names of the symlinks in tool_dir that resolve to version (or into it)."""
+    version_path = os.path.join(tool_dir, version)
+    return sorted(name for name in entries
+                  if symlink_resolves_into(tool_dir, entries, name, version_path))
+
+
+def other_versions(entries, version):
+    """Installed version directories in the tool directory, other than version."""
+    return sorted(name for name, (entry_type, _) in entries.items()
+                  if entry_type == 'd' and name != version and not name.startswith('.'))
+
+
+def plan_modulefile_changes(module_dir, entries, version, removed_links=()):
+    """
+    What has to happen to the other modulefiles before <module_dir>/<version> goes.
+
+    Returns a list of (name, action, argument) for every symlink in module_dir
+    that resolves to the version's modulefile:
+      * ('remove', None) for an alias named like a symlink that is removed from
+        the tool directory (latest, stable, ...), which can no longer load
+        anything once the release link is gone;
+      * ('symlink', target) when the version modulefile is itself a symlink: the
+        dependent is pointed straight at that target;
+      * ('hardlink', None) when the version modulefile is a regular file: the
+        dependent becomes a hard link to it, so it keeps the content after
+        <module_dir>/<version> is removed.
+    A dependent of a missing or dangling version modulefile is already broken and
+    is left alone.
+    """
+    version_entry = entries.get(version)
+    version_path = os.path.join(module_dir, version)
+    changes = []
+    for name in sorted(entries):
+        if name == version or name in MODULEFILE_TEMPLATE_NAMES:
+            continue
+        if not symlink_resolves_into(module_dir, entries, name, version_path):
+            continue
+        if name in removed_links:
+            changes.append((name, 'remove', None))
+        elif version_entry is None:
+            continue
+        elif version_entry[0] == 'l':
+            changes.append((name, 'symlink', version_entry[1]))
+        elif version_entry[0] == 'f':
+            changes.append((name, 'hardlink', None))
+    return changes
+
+
+class DeletePlan(object):
+    """Everything check_delete() verified for one site and execute_delete() removes."""
+
+    def __init__(self, vendor, tool, version, dest_host, dest, links, module_changes,
+                 has_module_file):
+        self.vendor = vendor
+        self.tool = tool
+        self.version = version
+        self.dest_host = dest_host
+        self.dest = dest
+        self.tool_dir = os.path.dirname(dest.rstrip("/"))
+        self.links = links
+        self.module_dir = module_dir_path(vendor, tool)
+        self.module_file = "%s/%s" % (self.module_dir, version)
+        self.module_changes = module_changes
+        self.has_module_file = has_module_file
+
+    def describe(self):
+        """Lines naming everything this plan removes or changes."""
+        lines = ["%s on %s" % (self.dest, self.dest_host)]
+        lines.extend("  symlink %s/%s" % (self.tool_dir, name) for name in self.links)
+        if self.has_module_file:
+            lines.append("  modulefile %s" % self.module_file)
+        for name, action, argument in self.module_changes:
+            lines.append("  modulefile %s/%s: %s%s" % (self.module_dir, name, action,
+                                                        " -> %s" % argument if argument else ""))
+        return lines
+
+
+def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False):
+    """
+    Delete vendor/tool/version from one site.
+
+    Returns:
+        0 on success, exits the program on any failure.
+    """
+    return delete_from_sites(vendor, tool, version, [(dest_host, dest_host, dest)],
+                             remove_links=remove_links)
+
+
+def delete_from_sites(vendor, tool, version, targets, remove_links=False):
+    """
+    Delete vendor/tool/version from every (site, dest_host, dest) in targets.
+
+    Every site is checked before anything is removed, and one confirmation
+    covers all of them, so a check that fails on one site cannot leave the
+    version deleted on another.
+
+    Returns:
+        0 on success, exits the program on any failure.
+    """
+    plans = []
+    for site, dest_host, dest in targets:
+        logger.info("Checking %s on %s ..." % (dest, site))
+        plans.append(check_delete(vendor, tool, version, dest_host, dest,
+                                  remove_links=remove_links))
+
+    if confirm_delete(plans):
+        for (site, _, dest), plan in zip(targets, plans):
+            logger.info("Deleting %s from %s ..." % (dest, site))
+            execute_delete(plan)
+    return 0
+
+
+def check_delete(vendor, tool, version, dest_host, dest, remove_links=False):
+    """
+    Verify that vendor/tool/version may be deleted from one site, without
+    changing anything, and return the DeletePlan for it.
 
     This function enforces strict safety controls:
       1. vendor, tool, and version must all be fully defined directory names
@@ -374,9 +559,14 @@ def delete_tool(vendor, tool, version, dest_host, dest):
          must contain the installing user's name; only that user may delete.
       3. The deletion must occur within ``delete_time_limit`` minutes of the
          original installation time.
-      4. The caller must interactively type "DELETE" (all caps) to confirm.
-      5. Pretend mode reports whether all conditions are met but does not
-         actually remove anything.
+      4. Symlinks in the tool directory that resolve to the version (latest,
+         current, stable, ...) must not be left broken. While other versions
+         remain the delete is refused until they are re-targeted with addlink,
+         unless remove_links is set. When the version is the last one installed
+         they are removed with it.
+
+    confirm_delete() then asks for the interactive "DELETE" confirmation (or
+    reports the plan in pretend mode) and execute_delete() performs it.
 
     Args:
         vendor:    The vendor name (e.g. "synopsys").
@@ -385,9 +575,11 @@ def delete_tool(vendor, tool, version, dest_host, dest):
         dest_host: The host with write access to /tools_vendor (from siteHash).
         dest:      The full destination path
                    (e.g. /tools_vendor/synopsys/vcs/2023.12).
+        remove_links: Remove the symlinks that resolve to version even though
+                   other versions remain, instead of refusing.
 
     Returns:
-        0 on success, exits the program on any failure.
+        The DeletePlan; exits the program when any check fails.
     """
     import re
 
@@ -552,19 +744,75 @@ def delete_tool(vendor, tool, version, dest_host, dest):
                 (elapsed_minutes, delete_time_limit))
 
     # ------------------------------------------------------------------ #
-    # 6. Interactive confirmation — user must type DELETE                 #
+    # 6. Symlinks and modulefiles that depend on this version            #
     # ------------------------------------------------------------------ #
-    if pretend:
+    tool_dir = os.path.dirname(dest.rstrip("/"))
+    tool_entries = list_directory_entries(tool_dir, dest_host)
+    if tool_entries is None:
+        logger.error("Cannot list %s on %s, so symlinks to %s cannot be checked. "
+                     "Deletion is not allowed." % (tool_dir, dest_host, version))
+        sys.exit(1)
+
+    links = links_to_version(tool_dir, tool_entries, version)
+    remaining = other_versions(tool_entries, version)
+
+    if links and remaining and not remove_links:
+        logger.error("Cannot delete %s: these symlinks in %s still point at it:" % (version, tool_dir))
+        for name in links:
+            logger.error("  %s -> %s" % (name, tool_entries[name][1]))
+        logger.error("Other installed versions: %s" % ', '.join(remaining))
+        logger.error("Re-target each symlink to another version first:")
+        for name in links:
+            logger.error("  cadinstall.py addlink --vendor %s --tool %s --version <version> --link %s"
+                         % (vendor, tool, name))
+        logger.error("or rerun with --remove-links to delete them with this version.")
+        logger.error("Nothing has been changed.")
+        sys.exit(1)
+
+    if links:
+        reason = "--remove-links" if remaining else "this is the last installed version"
+        logger.info("Symlinks to remove with %s on %s (%s): %s"
+                    % (version, dest_host, reason, ', '.join(links)))
+
+    module_dir = module_dir_path(vendor, tool)
+    if _directory_exists(module_dir, dest_host):
+        module_entries = list_directory_entries(module_dir, dest_host)
+        if module_entries is None:
+            logger.error("Cannot list %s on %s, so modulefiles that depend on %s cannot be "
+                         "checked. Deletion is not allowed." % (module_dir, dest_host, version))
+            sys.exit(1)
+    else:
+        module_entries = {}
+    has_module_file = version in module_entries and version not in MODULEFILE_TEMPLATE_NAMES
+    module_changes = plan_modulefile_changes(module_dir, module_entries, version, links)
+
+    return DeletePlan(vendor, tool, version, dest_host, dest, links, module_changes,
+                      has_module_file)
+
+
+def confirm_delete(plans):
+    """
+    Ask once, for every site, for the interactive "DELETE" confirmation.
+
+    In pretend mode the plans are reported instead and False is returned, so
+    nothing is removed. Returns True once the user has confirmed; exits the
+    program when the confirmation is refused.
+    """
+    if lib.my_globals.get_pretend():
         logger.info("Pretend mode: all conditions are met. In a real run the user "
-                     "would be prompted to type 'DELETE' to confirm removal of:")
-        logger.info("  %s on %s" % (dest, dest_host))
+                    "would be prompted to type 'DELETE' to confirm removal of:")
+        for plan in plans:
+            for line in plan.describe():
+                logger.info("  %s" % line)
         logger.info("Pretend mode: no actual removal performed.")
-        return 0
+        return False
 
     logger.info("")
     logger.info("=" * 70)
     logger.info("WARNING: You are about to permanently delete:")
-    logger.info("  %s on %s" % (dest, dest_host))
+    for plan in plans:
+        for line in plan.describe():
+            logger.info("  %s" % line)
     logger.info("")
     logger.info("Type DELETE (all caps) to confirm: ")
     logger.info("=" * 70)
@@ -581,22 +829,58 @@ def delete_tool(vendor, tool, version, dest_host, dest):
         sys.exit(1)
 
     logger.info("Confirmation accepted. Proceeding with deletion ...")
+    return True
 
-    # ------------------------------------------------------------------ #
-    # 7. Perform the actual removal                                      #
-    # ------------------------------------------------------------------ #
-    if is_local:
-        rm_command = "/usr/bin/rm -rf %s" % dest
-    else:
-        rm_command = "/usr/bin/ssh %s /usr/bin/rm -rf %s" % (dest_host, dest)
 
-    status = run_command(rm_command)
+def execute_delete(plan):
+    """
+    Remove what check_delete() planned for one site.
 
-    if status != 0:
+    Returns:
+        0 on success, exits the program on any failure.
+    """
+    dest_host = plan.dest_host
+
+    # Re-pointing leaves every dependent loading the same content, so it is
+    # done before anything is removed and a failure stops the delete here.
+    for name, action, argument in plan.module_changes:
+        if action == 'remove':
+            continue
+        dependent = "%s/%s" % (plan.module_dir, name)
+        if action == 'symlink':
+            command = "/usr/bin/ln -sfn %s %s" % (shlex.quote(argument), shlex.quote(dependent))
+        else:
+            command = "/usr/bin/ln -f %s %s" % (shlex.quote(plan.module_file), shlex.quote(dependent))
+        if run_command(_on_host(dest_host, command)) != 0:
+            logger.error("Failed to re-point modulefile %s on %s. Nothing has been deleted on %s."
+                         % (dependent, dest_host, dest_host))
+            sys.exit(1)
+        logger.info("Re-pointed modulefile %s on %s" % (dependent, dest_host))
+
+    for name in plan.links:
+        link_path = "%s/%s" % (plan.tool_dir, name)
+        if run_command(_on_host(dest_host, "/usr/bin/rm -f %s" % shlex.quote(link_path))) != 0:
+            logger.error("Failed to remove symlink %s on %s" % (link_path, dest_host))
+            sys.exit(1)
+        logger.info("Removed symlink %s on %s" % (link_path, dest_host))
+
+    if run_command(_on_host(dest_host, "/usr/bin/rm -rf %s" % shlex.quote(plan.dest))) != 0:
         logger.error("Something failed during the deletion. Exiting ...")
         sys.exit(1)
 
-    logger.info("Successfully deleted %s/%s/%s on %s" % (vendor, tool, version, dest_host))
+    stale_modulefiles = ["%s/%s" % (plan.module_dir, name)
+                         for name, action, _ in plan.module_changes if action == 'remove']
+    if plan.has_module_file:
+        stale_modulefiles.append(plan.module_file)
+    for path in stale_modulefiles:
+        if run_command(_on_host(dest_host, "/usr/bin/rm -f %s" % shlex.quote(path))) != 0:
+            logger.error("%s was deleted but its modulefile %s could not be removed on %s"
+                         % (plan.dest, path, dest_host))
+            sys.exit(1)
+        logger.info("Removed modulefile %s on %s" % (path, dest_host))
+
+    logger.info("Successfully deleted %s/%s/%s on %s"
+                % (plan.vendor, plan.tool, plan.version, dest_host))
     return 0
 
 
