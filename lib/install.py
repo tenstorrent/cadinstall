@@ -364,9 +364,10 @@ def check_tmpdir_access():
     return True
 
 
-# Modulefile templates shared by every version of a tool. They are never
-# removed or re-pointed by delete.
-MODULEFILE_TEMPLATE_NAMES = ("commonModuleFile", ".commonModuleFile")
+# Modulefile templates shared by every version of a tool, in order of
+# preference: a dot name stays out of `module avail` without a .modulerc hide
+# entry. They are never removed or re-pointed by delete.
+MODULEFILE_TEMPLATE_NAMES = (".commonModuleFile", "commonModuleFile")
 
 
 def module_dir_path(vendor, tool):
@@ -404,6 +405,21 @@ def list_directory_entries(path, dest_host):
         entry_type, name, target = fields
         entries[name] = (entry_type, target)
     return entries
+
+
+def find_modulefile_template(module_dir, dest_host):
+    """
+    The name of the template a new version modulefile links to, or None.
+
+    .commonModuleFile is preferred over commonModuleFile when both exist.
+    """
+    for name in MODULEFILE_TEMPLATE_NAMES:
+        path = "%s/%s" % (module_dir, name)
+        status, _ = run_command_with_output(_on_host(dest_host, "/bin/test -f %s" % shlex.quote(path)),
+                                            log_stdout=False, log_stderr=False, force_run=True)
+        if status == 0:
+            return name
+    return None
 
 
 def _directory_exists(path, dest_host):
@@ -1003,7 +1019,8 @@ def check_module_permissions(vendor, tool, dest_host):
 def install_module_files(vendor, tool, version, dest_host):
     """
     Install module files for the given vendor/tool/version.
-    Creates symlinks pointing to commonModuleFile in the module path.
+    Creates <module_dir>/<version> as a symlink to the tool's template:
+    .commonModuleFile when it exists, otherwise commonModuleFile.
     
     Args:
         dest_host: The host with write access to /tools_vendor (from siteHash)
@@ -1049,13 +1066,17 @@ def install_module_files(vendor, tool, version, dest_host):
             else:
                 logger.info("Removed existing module file: %s" % module_file)
     
-    # Create symlink to commonModuleFile - use setuid binary through run_command
-    if is_local:
-        ln_command = "/usr/bin/ln -sf commonModuleFile %s" % module_file
+    template = find_modulefile_template(module_dir, dest_host)
+    if template is None:
+        template = "commonModuleFile"
+        logger.warning("No modulefile template (%s) in %s on %s"
+                       % (" or ".join(MODULEFILE_TEMPLATE_NAMES), module_dir, dest_host))
     else:
-        ln_command = "/usr/bin/ssh %s /usr/bin/ln -sf commonModuleFile %s" % (dest_host, module_file)
-    
-    ln_status = run_command(ln_command)
+        logger.info("Using modulefile template %s/%s" % (module_dir, template))
+
+    # The setuid helper accepts `ln -sfn <name> <module file>` for any single
+    # name beside the link; `ln -sf` is limited to commonModuleFile.
+    ln_status = run_command(_on_host(dest_host, "/usr/bin/ln -sfn %s %s" % (template, module_file)))
     if ln_status != 0:
         logger.error("Failed to create module symlink: %s" % module_file)
         return ln_status
@@ -1072,7 +1093,7 @@ def install_module_files(vendor, tool, version, dest_host):
             logger.error("Module symlink creation failed - symlink does not exist: %s" % module_file)
             return verify_status
         
-        logger.info("Created module symlink: %s -> commonModuleFile" % module_file)
+        logger.info("Created module symlink: %s -> %s" % (module_file, template))
     
     return 0
 

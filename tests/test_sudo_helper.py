@@ -194,6 +194,14 @@ class TestCadinstallCommandsAreAccepted(HelperTestCase):
         self.assert_all_accepted(calls, at_least=18)
         self.assertFalse(any(SSH in command for command, _ in calls))
 
+    def test_modulefile_links_to_the_dot_template(self):
+        for same_host in (False, True):
+            with self.through_helper(same_host=same_host) as calls:
+                self.assertEqual(lib.install.install_module_files('FOSS', 'demo', '1.0', HOST), 0)
+            self.assert_all_accepted(calls, at_least=4)
+            self.assertTrue(any('/usr/bin/ln -sfn .commonModuleFile' in command
+                                for command, _ in calls))
+
     def test_precheck_queries(self):
         with self.through_helper() as calls:
             lib.utils.get_available_space(ROOT + '/FOSS', HOST)
