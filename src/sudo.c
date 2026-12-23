@@ -90,6 +90,8 @@
 #define MAX_CHAIN 8          /* commands joined with && in one ssh call */
 #define MAX_OUT (MAX_WORDS + 16)
 #define MAX_METADATA_BYTES (1024 * 1024)
+#define MAX_EXCLUDE_PATTERNS 32
+#define MAX_EXCLUDE_LEN 256
 
 #define LOCAL 1
 #define REMOTE 2
@@ -268,6 +270,24 @@ static int is_metadata_file(const char *p)
     const char *slash = strrchr(p, '/');
 
     return release_tree_depth(p) == 4 && slash != NULL && streq(slash + 1, METADATA_NAME);
+}
+
+/*
+ * An install --exclude pattern. rsync still reads "+ " and "- " prefixes on
+ * --exclude and "!" clears every earlier rule, so those are refused: a
+ * pattern can only ever exclude more from the caller's own source.
+ */
+static int valid_exclude_pattern(const char *s)
+{
+    size_t len = strlen(s);
+
+    if (len == 0 || len > MAX_EXCLUDE_LEN)
+        return 0;
+    if (s[0] == '!')
+        return 0;
+    if ((s[0] == '+' || s[0] == '-') && (s[1] == ' ' || s[1] == ','))
+        return 0;
+    return 1;
 }
 
 static int valid_octal(const char *s)
@@ -1192,8 +1212,9 @@ static const char *checked_rsync_path(const char *value, const struct rsync_dest
 /*
  * The three rsync calls cadinstall makes:
  *
- *   -av --chmod=... --exclude-from=... --chown=u:g [--rsync-path=...] <src>/ [host:]<release>/
- *        the release itself
+ *   -av --chmod=... [--exclude-from=...] [--exclude=<pattern>]... [--delete] --chown=u:g
+ *       [--rsync-path=...] <src>/ [host:]<release>/
+ *        the release itself (--delete for install --force)
  *   -rptv <stage>/<version> [host:]<tool dir>/
  *        the first metadata file, which also creates the release directory
  *   -avp <stage>/<version>/.cadinstall.metadata [host:]<release>/.cadinstall.metadata
@@ -1213,6 +1234,9 @@ static void v_rsync(const char **w, size_t n, int where, struct vec *o)
     const char *exclude_opt = NULL;
     const char *chown_opt = NULL;
     const char *rsync_path = NULL;
+    const char *patterns[MAX_EXCLUDE_PATTERNS];
+    size_t npatterns = 0;
+    int delete_opt = 0;
     const char *src;
     size_t i;
 
@@ -1225,6 +1249,14 @@ static void v_rsync(const char **w, size_t n, int where, struct vec *o)
             chmod_opt = w[i] + strlen("--chmod=");
             if (!streq(chmod_opt, RSYNC_CHMOD_LEGACY) && !streq(chmod_opt, RSYNC_CHMOD_TREE))
                 deny("rsync --chmod must be %s", RSYNC_CHMOD_TREE);
+        } else if (starts_with(w[i], "--exclude=")) {
+            if (npatterns == MAX_EXCLUDE_PATTERNS)
+                deny("at most %d rsync --exclude patterns", MAX_EXCLUDE_PATTERNS);
+            if (!valid_exclude_pattern(w[i] + strlen("--exclude=")))
+                deny("rsync --exclude pattern is not allowed: %s", w[i]);
+            patterns[npatterns++] = w[i];
+        } else if (streq(w[i], "--delete") && !delete_opt) {
+            delete_opt = 1;
         } else if (starts_with(w[i], "--exclude-from=") && exclude_opt == NULL) {
             exclude_opt = w[i] + strlen("--exclude-from=");
         } else if (starts_with(w[i], "--chown=") && chown_opt == NULL) {
@@ -1244,9 +1276,14 @@ static void v_rsync(const char **w, size_t n, int where, struct vec *o)
 
     push(o, w[0]);
 
+    if (!streq(w[1], "-av") && (npatterns > 0 || delete_opt))
+        deny("rsync --exclude and --delete are only allowed with -av");
+
     if (streq(w[1], "-av")) {
-        if (chmod_opt == NULL || exclude_opt == NULL || chown_opt == NULL)
-            deny("rsync -av needs --chmod, --exclude-from and --chown");
+        size_t p;
+
+        if (chmod_opt == NULL || chown_opt == NULL)
+            deny("rsync -av needs --chmod and --chown");
         if (!dest.trailing_slash || !is_release(dest.path))
             deny("rsync destination must be %s/<vendor>/<tool>/<version>/: %s", MANAGED_ROOT,
                  w[i + 1]);
@@ -1255,9 +1292,18 @@ static void v_rsync(const char **w, size_t n, int where, struct vec *o)
 
         push(o, "-av");
         push(o, "--chmod=" RSYNC_CHMOD_TREE);
-        push(o, checked_exclude_file(exclude_opt));
-        /* The metadata file is written separately; never take it from the source. */
+        /*
+         * The metadata file is written separately; never take it from the
+         * source. As the first rule it wins over any later pattern, and as an
+         * excluded file it is also protected from --delete.
+         */
         push(o, "--exclude=/" METADATA_NAME);
+        if (exclude_opt != NULL)
+            push(o, checked_exclude_file(exclude_opt));
+        for (p = 0; p < npatterns; p++)
+            push(o, patterns[p]);
+        if (delete_opt)
+            push(o, "--delete");
         push(o, chown_opt);
         if (rsync_path != NULL)
             push(o, checked_rsync_path(rsync_path, &dest));

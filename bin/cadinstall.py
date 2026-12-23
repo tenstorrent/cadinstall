@@ -79,6 +79,15 @@ Examples:
   # Skip module file installation (useful when permissions are insufficient)
   cadinstall.py install --vendor synopsys --tool vcs --version 2023.12 --src /tmp/vcs_install --skip-modules
 
+  # Publish this version's own modulefile (later versions inherit it)
+  cadinstall.py install --vendor synopsys --tool vcs --version 2023.12 --src /tmp/vcs_install --modulefile /tmp/vcs.module
+
+  # Ship __pycache__ (skip etc/rsync_exclude_list.txt) but leave out test data
+  cadinstall.py install --vendor FOSS --tool python --version 3.12.10 --src /tmp/python --no-default-excludes --exclude 'tests/data/'
+
+  # Replace an existing version: anything no longer in the source is removed
+  cadinstall.py --force install --vendor synopsys --tool vcs --version 2023.12 --src /tmp/vcs_install
+
   # Record release details in .cadinstall.metadata
   cadinstall.py install --vendor synopsys --tool vcs --version 2023.12 --src /tmp/vcs_install --comment "triggered by alice; pipeline https://ci.example/job/1; notes https://wiki.example/release"
 
@@ -114,6 +123,9 @@ if 'delete' not in disabled_subcommands:
 
   # Delete a version together with the symlinks (latest, stable, ...) that point at it
   cadinstall.py delete --vendor synopsys --tool vcs --version 2023.12 --remove-links
+
+  # Delete without the interactive DELETE prompt (automation); all other checks still apply
+  cadinstall.py delete --vendor synopsys --tool vcs --version 2023.12 --yes
 """
 parser = argparse.ArgumentParser(
     description='Install tools from vendors across multiple sites',
@@ -124,7 +136,7 @@ parser.add_argument('--verbose', '-v', action='count', default=0, help='Print al
 parser.add_argument('--vv', action='store_true', help='Print all output to the console and the log file, but also print out the commands that are being run')
 parser.add_argument('--quiet', '-q', action='store_true', help='Suppress all output to the console except for errors. Print all output to the log file')
 parser.add_argument('--pretend', '-p', action='store_true', help='Print out the command that would be run, but do not actually run the command')
-parser.add_argument('--force', '-f', action='store_true', help='Forces the installation despite any warnings/errors such as the destination already existing')
+parser.add_argument('--force', '-f', action='store_true', help='Forces the installation despite any warnings/errors such as the destination already existing. An existing version directory is replaced: anything not in the source is removed')
 subparsers = parser.add_subparsers(dest='subcommand', help='Available subcommands')
 install_parser = subparsers.add_parser('install', help='Install a tool from a vendor')
 install_required = install_parser.add_argument_group('required arguments')
@@ -137,6 +149,8 @@ install_parser.add_argument('--sites', type=str, required=False, help='Comma-sep
 install_parser.add_argument('--group', dest="group", default=dest_group, help='The group to own the destination directory, replacing the default from tool_defs (default: %s). Quote names that contain spaces, e.g. --group "domain users"' % dest_group)
 install_parser.add_argument('--skip-modules', dest="skip_modules", action='store_true', help='Skip module file installation (useful when permissions are insufficient)')
 install_parser.add_argument('--modulefile', dest="modulefile", required=False, help='A modulefile for this version, installed as <modulefiles>/<vendor>/<tool>/<version> without changing the tool\'s template. Later versions installed without --modulefile inherit it')
+install_parser.add_argument('--exclude', dest="excludes", action='append', default=[], metavar='PATTERN', help='An rsync exclude pattern for the release copy, in addition to etc/rsync_exclude_list.txt. Repeat for several patterns')
+install_parser.add_argument('--no-default-excludes', dest="no_default_excludes", action='store_true', help='Do not apply etc/rsync_exclude_list.txt to the release copy (e.g. to ship __pycache__). .cadinstall.metadata is always excluded')
 install_parser.add_argument('--comment', dest="comment", required=False, help='Release details recorded in .cadinstall.metadata (e.g. triggering user, pipeline URL, release notes link). Quote the value if it contains spaces')
 
 # --- addlink subcommand (gated by disabled_subcommands in tool_defs.py) ---
@@ -157,6 +171,7 @@ if 'delete' not in disabled_subcommands:
     delete_required.add_argument('--tool', '-t', dest="tool", required=True, help='The tool to delete (e.g., vcs, icc2)')
     delete_required.add_argument('--version', '-ver', dest="version", required=True, help='The version of the tool to delete (e.g., 2023.12)')
     delete_parser.add_argument('--sites', type=str, required=False, help='Comma-separated list of sites to delete the tool from. Valid values: aus, yyz. If not specified, deletes from all sites')
+    delete_parser.add_argument('--yes', '-y', dest="yes", action='store_true', help='Skip the interactive DELETE confirmation (for automated publish or rollback). Every other delete check still applies')
     delete_parser.add_argument('--remove-links', dest="remove_links", action='store_true', help='Remove the symlinks in the tool directory that point at the version instead of refusing to delete it. They are always removed when the version is the last one installed')
 
 args = parser.parse_args()
@@ -271,6 +286,21 @@ def main():
             install_parser.print_help()
             sys.exit(1)
 
+        excludes = list(args.excludes) if hasattr(args, 'excludes') and args.excludes else []
+        default_excludes = not (hasattr(args, 'no_default_excludes') and args.no_default_excludes)
+        if len(excludes) > MAX_EXCLUDE_PATTERNS:
+            logger.error("At most %d --exclude patterns are allowed" % MAX_EXCLUDE_PATTERNS)
+            sys.exit(1)
+        for pattern in excludes:
+            problem = check_exclude_pattern(pattern)
+            if problem:
+                logger.error("Invalid --exclude: %s" % problem)
+                sys.exit(1)
+        if not default_excludes:
+            logger.info("Not applying %s (--no-default-excludes)" % rsync_exclude_file)
+        for pattern in excludes:
+            logger.info("Excluding from the release copy: %s" % pattern)
+
         modulefile = args.modulefile if hasattr(args, 'modulefile') and args.modulefile else None
         if modulefile:
             if hasattr(args, 'skip_modules') and args.skip_modules:
@@ -341,6 +371,11 @@ def main():
                     logger.error("To install only to the other site(s), rerun with: --sites %s" % ','.join(other_sites))
                 sys.exit(1)
 
+            # --force may only replace a version the delete rules would let
+            # this user remove; check_install_owner exits otherwise.
+            if lib.my_globals.get_force():
+                check_force_replace(final_dest, dest_host)
+
             if not check_install_permissions(final_dest, dest_host):
                 logger.error("Insufficient permissions to install %s on %s." % (final_dest, site))
                 logger.error("Aborting installation to ALL sites. No changes have been made.")
@@ -384,7 +419,8 @@ def main():
                     sys.exit(1)
 
                 logger.info("Installing %s to %s ..." %(final_dest,site))
-                install_tool(vendor, tool, version, src, group, dest_host, final_dest)
+                install_tool(vendor, tool, version, src, group, dest_host, final_dest,
+                             excludes=excludes, default_excludes=default_excludes)
 
                 # install_tool's permission pass rewrites ownership and mode on
                 # the whole tree, so post-exec has to run after that or the
@@ -577,7 +613,8 @@ def main():
 
         final_dest = "%s/%s/%s/%s" % (dest, vendor, tool, version)
         targets = [(site, siteHash[site], final_dest) for site in sitesList]
-        delete_from_sites(vendor, tool, version, targets, remove_links=args.remove_links)
+        delete_from_sites(vendor, tool, version, targets, remove_links=args.remove_links,
+                          assume_yes=args.yes)
 
     else:
         logger.error("Unknown subcommand: %s" % args.subcommand)

@@ -158,12 +158,58 @@ def apply_install_permissions(dest, dest_host, group):
             logger.warning("Could not fully apply install permissions with: %s" % command)
 
 
-def install_tool(vendor, tool, version, src, group, dest_host, dest):
+MAX_EXCLUDE_PATTERNS = 32
+MAX_EXCLUDE_LEN = 256
+
+
+def check_exclude_pattern(pattern):
+    """
+    Why an install --exclude pattern cannot be used, or None when it can.
+
+    These are the setuid helper's rules: rsync still reads "+ " and "- "
+    prefixes on --exclude and "!" clears every earlier rule, so a pattern may
+    only ever exclude more from the source.
+    """
+    if not pattern or len(pattern) > MAX_EXCLUDE_LEN:
+        return "an exclude pattern must be 1 to %d characters: %r" % (MAX_EXCLUDE_LEN, pattern)
+    if pattern.startswith("!"):
+        return "an exclude pattern cannot start with '!': %r" % pattern
+    if pattern[0] in "+-" and pattern[1:2] in (" ", ","):
+        return "an exclude pattern cannot start with an rsync rule prefix ('+ ', '- '): %r" % pattern
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in pattern):
+        return "an exclude pattern cannot contain control characters: %r" % pattern
+    return None
+
+
+def release_copy_options(excludes=(), default_excludes=True, delete=False):
+    """
+    The rsync options that copy a release.
+
+    etc/rsync_exclude_list.txt applies unless default_excludes is False, then
+    each of excludes is added. delete (install --force) removes entries of an
+    existing version directory that are no longer in the source; the setuid
+    helper always excludes .cadinstall.metadata, which also keeps it from
+    being deleted.
+    """
+    options = ["-av", "--chmod=%s" % rsync_chmod]
+    if default_excludes:
+        options.append("--exclude-from=%s" % rsync_exclude_file)
+    options.extend("--exclude=%s" % shlex.quote(pattern) for pattern in excludes)
+    if delete:
+        options.append("--delete")
+    return " ".join(options)
+
+
+def install_tool(vendor, tool, version, src, group, dest_host, dest, excludes=(),
+                 default_excludes=True):
     """
     Install a tool to the specified destination.
     
     Args:
-        dest_host: The host with write access to /tools_vendor (from siteHash)
+        dest_host:        The host with write access to /tools_vendor (from siteHash)
+        excludes:         Extra rsync exclude patterns (install --exclude)
+        default_excludes: Apply etc/rsync_exclude_list.txt (False with
+                          install --no-default-excludes)
 
     Note:
         The caller (install subcommand) validates that the destination does not
@@ -171,6 +217,10 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
         The destination directory is also pre-created by write_metadata so the
         deletion metadata is in place before anything is copied in, so this
         function intentionally does not re-run check_dest here.
+
+        With --force the destination may already hold an earlier copy of the
+        version. rsync then runs with --delete, so the result is the source
+        tree and nothing left over from before.
     """
     check_src(src)
 
@@ -186,10 +236,11 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
     # rejects that combination ("--groupmap conflicts with prior --chown").
     # Quote user:group so --group values like "domain users" stay one argument.
     owner_group = shell_owner_group(cadtools_user, group)
+    options = release_copy_options(excludes, default_excludes, delete=lib.my_globals.get_force())
     if check_same_host(dest_host) == 0:
         command = (
             "%s %s --chown=%s %s/ %s/"
-            % (rsync, rsync_options, owner_group, src, dest)
+            % (rsync, options, owner_group, src, dest)
         )
     else:
         # Different host - use SSH rsync. chmod the dest dir that mkdir creates
@@ -199,7 +250,7 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
             "--rsync-path=\'%s -p %s && /usr/bin/chmod %s %s && %s\' %s/ %s:%s/"
             % (
                 rsync,
-                rsync_options,
+                options,
                 owner_group,
                 mkdir,
                 dest,
@@ -589,7 +640,7 @@ class DeletePlan(object):
         return lines
 
 
-def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False):
+def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False, assume_yes=False):
     """
     Delete vendor/tool/version from one site.
 
@@ -597,16 +648,16 @@ def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False):
         0 on success, exits the program on any failure.
     """
     return delete_from_sites(vendor, tool, version, [(dest_host, dest_host, dest)],
-                             remove_links=remove_links)
+                             remove_links=remove_links, assume_yes=assume_yes)
 
 
-def delete_from_sites(vendor, tool, version, targets, remove_links=False):
+def delete_from_sites(vendor, tool, version, targets, remove_links=False, assume_yes=False):
     """
     Delete vendor/tool/version from every (site, dest_host, dest) in targets.
 
     Every site is checked before anything is removed, and one confirmation
-    covers all of them, so a check that fails on one site cannot leave the
-    version deleted on another.
+    covers all of them (none with assume_yes), so a check that fails on one
+    site cannot leave the version deleted on another.
 
     Returns:
         0 on success, exits the program on any failure.
@@ -617,7 +668,7 @@ def delete_from_sites(vendor, tool, version, targets, remove_links=False):
         plans.append(check_delete(vendor, tool, version, dest_host, dest,
                                   remove_links=remove_links))
 
-    if confirm_delete(plans):
+    if confirm_delete(plans, assume_yes=assume_yes):
         for (site, _, dest), plan in zip(targets, plans):
             logger.info("Deleting %s from %s ..." % (dest, site))
             execute_delete(plan)
@@ -699,126 +750,9 @@ def check_delete(vendor, tool, version, dest_host, dest, remove_links=False):
         logger.info("Pretend mode: would verify destination directory exists: %s on %s" % (dest, dest_host))
 
     # ------------------------------------------------------------------ #
-    # 3. Read and parse the metadata file                                #
+    # 3-5. Only the installing user, within the time window              #
     # ------------------------------------------------------------------ #
-    metadata_file = dest + "/.cadinstall.metadata"
-    metadata_contents = None
-
-    if not pretend:
-        if is_local:
-            cat_command = "/bin/cat %s" % metadata_file
-        else:
-            cat_command = "/usr/bin/ssh %s /bin/cat %s" % (dest_host, metadata_file)
-
-        status, output = run_command_with_output(cat_command, force_run=False)
-        if status != 0 or not output.strip():
-            logger.error("Cannot read metadata file: %s on %s" % (metadata_file, dest_host))
-            logger.error("Without the metadata file the installing user and install time "
-                         "cannot be determined. Deletion is not allowed.")
-            sys.exit(1)
-        metadata_contents = output.strip()
-    else:
-        # In pretend mode we still try to read the metadata so we can
-        # report whether the conditions *would* be met.
-        if is_local:
-            cat_command = "/bin/cat %s" % metadata_file
-        else:
-            cat_command = "/usr/bin/ssh %s /bin/cat %s" % (dest_host, metadata_file)
-
-        status, output = run_command_with_output(cat_command, force_run=True)
-        if status != 0 or not output.strip():
-            logger.error("Cannot read metadata file: %s on %s" % (metadata_file, dest_host))
-            logger.error("Without the metadata file the installing user and install time "
-                         "cannot be determined. Deletion would not be allowed.")
-            sys.exit(1)
-        metadata_contents = output.strip()
-
-    # Parse key fields from the metadata file
-    installed_by = None
-    install_started_on = None
-    install_completed_on = None
-    legacy_installed_on = None
-    for line in metadata_contents.splitlines():
-        if line.startswith("Installed by:"):
-            installed_by = line.split(":", 1)[1].strip()
-        elif line.startswith("Install started on:"):
-            install_started_on = line.split(":", 1)[1].strip()
-        elif line.startswith("Install completed on:"):
-            install_completed_on = line.split(":", 1)[1].strip()
-        elif line.startswith("Installed on:"):
-            # Legacy metadata format (pre HWINFRA-938) used a single
-            # "Installed on" timestamp. Keep reading it as a fallback so that
-            # tools installed with the old format can still be deleted.
-            legacy_installed_on = line.split(":", 1)[1].strip()
-
-    # Deletion policy timestamp: prefer the completion time (a fully completed
-    # install). If only the start time exists the install was interrupted, so
-    # base the policy on when it started. Fall back to the legacy timestamp for
-    # metadata written before this field was split.
-    if install_completed_on:
-        installed_on = install_completed_on
-        install_time_label = "Install completed on"
-    elif install_started_on:
-        installed_on = install_started_on
-        install_time_label = "Install started on"
-    else:
-        installed_on = legacy_installed_on
-        install_time_label = "Installed on"
-
-    # ------------------------------------------------------------------ #
-    # 4. Verify the current user is the one who performed the install    #
-    # ------------------------------------------------------------------ #
-    current_user = getpass.getuser()
-
-    if not installed_by:
-        logger.error("Could not determine the installing user from the metadata file.")
-        logger.error("Deletion is not allowed.")
-        sys.exit(1)
-
-    if current_user != installed_by:
-        logger.error("Deletion is only permitted by the user who performed the installation.")
-        logger.error("Current user : %s" % current_user)
-        logger.error("Installed by : %s" % installed_by)
-        sys.exit(1)
-
-    logger.info("User check passed: current user '%s' matches installing user '%s'" %
-                (current_user, installed_by))
-
-    # ------------------------------------------------------------------ #
-    # 5. Verify the deletion is within the allowed time window           #
-    # ------------------------------------------------------------------ #
-    if not installed_on:
-        logger.error("Could not determine the installation timestamp from the metadata file.")
-        logger.error("Deletion is not allowed.")
-        sys.exit(1)
-
-    install_time = _parse_metadata_time(installed_on)
-    if install_time is None:
-        logger.error("Could not parse installation timestamp: '%s'" % installed_on)
-        logger.error("Deletion is not allowed.")
-        sys.exit(1)
-
-    from lib.tool_defs import delete_time_limit
-    # Compare against "now" in the same awareness as the stored timestamp:
-    # timezone-aware for current metadata, naive for legacy metadata.
-    if install_time.tzinfo is not None:
-        now = datetime.now(install_time.tzinfo)
-    else:
-        now = datetime.now()
-    elapsed = now - install_time
-    elapsed_minutes = elapsed.total_seconds() / 60.0
-
-    if elapsed_minutes > delete_time_limit:
-        now_display = _format_metadata_time(now) if now.tzinfo is not None else str(now)
-        logger.error("Deletion time window has expired.")
-        logger.error("%-19s: %s" % (install_time_label, installed_on))
-        logger.error("Current time       : %s" % now_display)
-        logger.error("Elapsed            : %.1f minutes" % elapsed_minutes)
-        logger.error("Allowed time limit : %d minutes" % delete_time_limit)
-        sys.exit(1)
-
-    logger.info("Time check passed: %.1f minutes elapsed (limit: %d minutes)" %
-                (elapsed_minutes, delete_time_limit))
+    check_install_owner(dest, dest_host, "Deletion")
 
     # ------------------------------------------------------------------ #
     # 6. Symlinks and modulefiles that depend on this version            #
@@ -867,13 +801,136 @@ def check_delete(vendor, tool, version, dest_host, dest, remove_links=False):
                       has_module_file)
 
 
-def confirm_delete(plans):
+def check_force_replace(dest, dest_host):
+    """
+    install --force over an existing release is held to the delete rule: only
+    the installing user, within the time window. A release that does not exist
+    yet needs no check. Exits the program when the rule is not met.
+    """
+    if not _directory_exists(dest, dest_host):
+        return
+    logger.info("%s already exists on %s; checking that --force may replace it ..."
+                % (dest, dest_host))
+    check_install_owner(dest, dest_host, "Replacing an existing version with --force")
+
+
+def check_install_owner(dest, dest_host, action):
+    """
+    The rule that limits changes to an installed release: only the user who
+    installed it, and only within ``delete_time_limit`` minutes of the install.
+    delete and install --force both go through it.
+
+    The metadata is read even in pretend mode, so a dry run reports whether the
+    change would be allowed.
+
+    Args:
+        dest:   The release directory.
+        action: What is being checked, for the messages ("Deletion", ...).
+
+    Exits the program when the rule is not met.
+    """
+    metadata_file = dest + "/.cadinstall.metadata"
+    cat_command = _on_host(dest_host, "/bin/cat %s" % shlex.quote(metadata_file))
+    status, output = run_command_with_output(cat_command, force_run=True)
+    if status != 0 or not output.strip():
+        logger.error("Cannot read metadata file: %s on %s" % (metadata_file, dest_host))
+        logger.error("Without the metadata file the installing user and install time "
+                     "cannot be determined. %s is not allowed." % action)
+        sys.exit(1)
+    metadata_contents = output.strip()
+
+    # Parse key fields from the metadata file
+    installed_by = None
+    install_started_on = None
+    install_completed_on = None
+    legacy_installed_on = None
+    for line in metadata_contents.splitlines():
+        if line.startswith("Installed by:"):
+            installed_by = line.split(":", 1)[1].strip()
+        elif line.startswith("Install started on:"):
+            install_started_on = line.split(":", 1)[1].strip()
+        elif line.startswith("Install completed on:"):
+            install_completed_on = line.split(":", 1)[1].strip()
+        elif line.startswith("Installed on:"):
+            # Legacy metadata format (pre HWINFRA-938) used a single
+            # "Installed on" timestamp. Keep reading it as a fallback so that
+            # tools installed with the old format can still be deleted.
+            legacy_installed_on = line.split(":", 1)[1].strip()
+
+    # Deletion policy timestamp: prefer the completion time (a fully completed
+    # install). If only the start time exists the install was interrupted, so
+    # base the policy on when it started. Fall back to the legacy timestamp for
+    # metadata written before this field was split.
+    if install_completed_on:
+        installed_on = install_completed_on
+        install_time_label = "Install completed on"
+    elif install_started_on:
+        installed_on = install_started_on
+        install_time_label = "Install started on"
+    else:
+        installed_on = legacy_installed_on
+        install_time_label = "Installed on"
+
+    # Only the user who performed the install.
+    current_user = getpass.getuser()
+
+    if not installed_by:
+        logger.error("Could not determine the installing user from the metadata file.")
+        logger.error("%s is not allowed." % action)
+        sys.exit(1)
+
+    if current_user != installed_by:
+        logger.error("%s is only permitted by the user who performed the installation." % action)
+        logger.error("Current user : %s" % current_user)
+        logger.error("Installed by : %s" % installed_by)
+        sys.exit(1)
+
+    logger.info("User check passed: current user '%s' matches installing user '%s'" %
+                (current_user, installed_by))
+
+    # Only within the time window.
+    if not installed_on:
+        logger.error("Could not determine the installation timestamp from the metadata file.")
+        logger.error("%s is not allowed." % action)
+        sys.exit(1)
+
+    install_time = _parse_metadata_time(installed_on)
+    if install_time is None:
+        logger.error("Could not parse installation timestamp: '%s'" % installed_on)
+        logger.error("%s is not allowed." % action)
+        sys.exit(1)
+
+    from lib.tool_defs import delete_time_limit
+    # Compare against "now" in the same awareness as the stored timestamp:
+    # timezone-aware for current metadata, naive for legacy metadata.
+    if install_time.tzinfo is not None:
+        now = datetime.now(install_time.tzinfo)
+    else:
+        now = datetime.now()
+    elapsed = now - install_time
+    elapsed_minutes = elapsed.total_seconds() / 60.0
+
+    if elapsed_minutes > delete_time_limit:
+        now_display = _format_metadata_time(now) if now.tzinfo is not None else str(now)
+        logger.error("%s is not allowed: the time window has expired." % action)
+        logger.error("%-19s: %s" % (install_time_label, installed_on))
+        logger.error("Current time       : %s" % now_display)
+        logger.error("Elapsed            : %.1f minutes" % elapsed_minutes)
+        logger.error("Allowed time limit : %d minutes" % delete_time_limit)
+        sys.exit(1)
+
+    logger.info("Time check passed: %.1f minutes elapsed (limit: %d minutes)" %
+                (elapsed_minutes, delete_time_limit))
+
+
+def confirm_delete(plans, assume_yes=False):
     """
     Ask once, for every site, for the interactive "DELETE" confirmation.
 
     In pretend mode the plans are reported instead and False is returned, so
-    nothing is removed. Returns True once the user has confirmed; exits the
-    program when the confirmation is refused.
+    nothing is removed. Returns True once the user has confirmed, or straight
+    away with assume_yes (delete --yes); exits the program when the
+    confirmation is refused.
     """
     if lib.my_globals.get_pretend():
         logger.info("Pretend mode: all conditions are met. In a real run the user "
@@ -891,6 +948,10 @@ def confirm_delete(plans):
         for line in plan.describe():
             logger.info("  %s" % line)
     logger.info("")
+    if assume_yes:
+        logger.info("--yes specified: skipping the DELETE confirmation.")
+        logger.info("=" * 70)
+        return True
     logger.info("Type DELETE (all caps) to confirm: ")
     logger.info("=" * 70)
 
