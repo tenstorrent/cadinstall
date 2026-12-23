@@ -371,6 +371,11 @@ def main():
                     logger.error("To install only to the other site(s), rerun with: --sites %s" % ','.join(other_sites))
                 sys.exit(1)
 
+            # --force may only replace a version the delete rules would let
+            # this user remove; check_install_owner exits otherwise.
+            if lib.my_globals.get_force():
+                check_force_replace(final_dest, dest_host)
+
             if not check_install_permissions(final_dest, dest_host):
                 logger.error("Insufficient permissions to install %s on %s." % (final_dest, site))
                 logger.error("Aborting installation to ALL sites. No changes have been made.")
