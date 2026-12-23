@@ -227,6 +227,28 @@ class TestCadinstallCommandsAreAccepted(HelperTestCase):
                                 for c in commands))
             self.assertTrue(any('/bin/test -e ' + MODULES + '/FOSS/demo/1.0' in c for c in commands))
 
+    def test_version_modulefile_commands(self):
+        modulefile = os.path.join(tempfile.mkdtemp(dir=self.tmp), 'demo.tcl')
+        with open(modulefile, 'w') as handle:
+            handle.write('#%Module1.0\n')
+        canned = (
+            ('/usr/bin/find %s/FOSS/demo ' % ROOT, 'd\t1.0\t\t100.0\nd\t2.0\t\t200.0\n'),
+            ('/usr/bin/find %s/FOSS/demo ' % MODULES,
+             'l\t1.0\t.commonModuleFile\t100.0\nf\t2.0\t\t200.0\nf\t.commonModuleFile\t\t1.0\n'),
+        )
+        for same_host in (False, True):
+            with self.through_helper(same_host=same_host, canned=canned) as calls:
+                self.assertEqual(lib.install.install_module_files(
+                    'FOSS', 'demo', '2.0', HOST, group='domain users', modulefile=modulefile), 0)
+                self.assertEqual(lib.install.install_module_files(
+                    'FOSS', 'demo', '3.0', HOST, group='domain users'), 0)
+            self.assert_all_accepted(calls, at_least=8)
+            commands = [command for command, _ in calls]
+            self.assertTrue(any('/usr/bin/rsync -avp' in c and c.endswith(MODULES + '/FOSS/demo/2.0')
+                                for c in commands))
+            self.assertTrue(any('/usr/bin/ln -f %s/FOSS/demo/2.0 %s/FOSS/demo/3.0' % (MODULES, MODULES)
+                                in c for c in commands))
+
     def test_precheck_queries(self):
         with self.through_helper() as calls:
             lib.utils.get_available_space(ROOT + '/FOSS', HOST)
@@ -241,7 +263,7 @@ class TestCadinstallCommandsAreAccepted(HelperTestCase):
         canned = (
             ('.cadinstall.metadata', metadata),
             ('modulefiles', module_listing),
-            ('-printf', "d\t1.0\t\nd\t2.0\t\nl\tlatest\t./1.0\n"),
+            ('-printf', "d\t1.0\t\t1.0\nd\t2.0\t\t2.0\nl\tlatest\t./1.0\t3.0\n"),
         )
         with self.through_helper(canned=canned) as calls:
             plan = lib.install.check_delete('FOSS', 'demo', '1.0', HOST, RELEASE, remove_links=True)
@@ -250,14 +272,15 @@ class TestCadinstallCommandsAreAccepted(HelperTestCase):
         return plan, calls
 
     def test_delete_repoints_symlinked_modulefiles(self):
-        plan, calls = self._delete("l\t1.0\tcommonModuleFile\nl\tlatest\t1.0\nl\tstable\t./1.0\n")
+        plan, calls = self._delete("l\t1.0\tcommonModuleFile\t1.0\nl\tlatest\t1.0\t1.0\n"
+                                   "l\tstable\t./1.0\t1.0\n")
         self.assertIn(('stable', 'symlink', 'commonModuleFile'), plan.module_changes)
         self.assertIn(('latest', 'remove', None), plan.module_changes)
         self.assert_all_accepted(calls, at_least=9)
         self.assertTrue(any('/usr/bin/ln -sfn' in command for command, _ in calls))
 
     def test_delete_hard_links_regular_modulefiles(self):
-        plan, calls = self._delete("f\t1.0\t\nl\tstable\t1.0\n")
+        plan, calls = self._delete("f\t1.0\t\t1.0\nl\tstable\t1.0\t1.0\n")
         self.assertIn(('stable', 'hardlink', None), plan.module_changes)
         self.assert_all_accepted(calls, at_least=8)
         self.assertTrue(any('/usr/bin/ln -f' in command for command, _ in calls))
@@ -486,7 +509,7 @@ class TestAbuseIsRefused(HelperTestCase):
             ('/usr/bin/find', ROOT + '/FOSS/demo', '-mindepth', '1', '-maxdepth', '1', '-printf',
              '%p\\n'),
             ('/usr/bin/find', '/home', '-mindepth', '1', '-maxdepth', '1', '-printf',
-             '%y\\t%f\\t%l\\n'),
+             '%y\\t%f\\t%l\\t%T@\\n'),
             ('/usr/bin/ln', '-s', '/bin/sh', RELEASE),
             ('/usr/bin/ln', '-sfT', '/etc/passwd', ROOT + '/FOSS/demo/latest'),
             ('/usr/bin/ln', '-sfT', './../../x', ROOT + '/FOSS/demo/latest'),
@@ -525,11 +548,10 @@ class TestAbuseIsRefused(HelperTestCase):
             ('/usr/bin/chown', '-h', 'cadtools:cadtools', ROOT),
             ('/usr/bin/chown', '-h', 'cadtools:cadtools', ROOT + '/tt'),
             ('/usr/bin/chown', '-h', 'cadtools:cadtools', RELEASE),
-            ('/usr/bin/chown', '-h', 'cadtools:cadtools', MODULES + '/FOSS/demo/1.0'),
+            ('/usr/bin/chown', '-h', 'cadtools:cadtools', MODULES + '/FOSS/demo/1.0/x'),
             ('/usr/bin/chown', '-h', 'cadtools:cadtools', '/etc'),
             ('/usr/bin/chown', '-h', '--reference=/bin/sh', ROOT + '/FOSS'),
             ('/usr/bin/chown', '-h', 'cadtools:cadtools', ROOT + '/FOSS', ROOT + '/x'),
-            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/1.0'),         # not the template
             (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/commonModuleFile'),
             (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/'),
             (RSYNC, '-avp', '/etc/passwd', template),                   # not the caller's staging
@@ -537,6 +559,30 @@ class TestAbuseIsRefused(HelperTestCase):
         for case in cases:
             with self.subTest(case=case):
                 self.refused(*case)
+
+    def test_version_modulefile_rules_are_narrow(self):
+        staged = os.path.join(tempfile.mkdtemp(prefix='stage.', dir=self.tmp), '2.0')
+        with open(staged, 'w') as handle:
+            handle.write('#%Module1.0\n')
+        big = os.path.join(os.path.dirname(staged), '3.0')
+        with open(big, 'w') as handle:
+            handle.write('#' * (1024 * 1024 + 1))
+        listing = ('-mindepth', '1', '-maxdepth', '1', '-printf')
+        cases = [
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/commonModuleFile'),
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo'),
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/2.0/'),
+            (RSYNC, '-avp', staged, MODULES + '/FOSS/demo/2.0/x'),
+            (RSYNC, '-avp', big, MODULES + '/FOSS/demo/3.0'),            # over 1 MiB
+            ('/usr/bin/chown', '-h', 'someone:cadtools', MODULES + '/FOSS/demo/2.0'),
+            ('/usr/bin/find', ROOT + '/FOSS/demo') + listing + ('%y\\t%f\\t%l\\n',),
+            ('/usr/bin/find', ROOT + '/FOSS/demo') + listing + ('%y\\t%f\\t%l\\t%T@\\n%p',),
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.refused(*case)
+        self.allowed(RSYNC, '-avp', staged, MODULES + '/FOSS/demo/2.0')
+        self.allowed('/usr/bin/find', MODULES + '/FOSS/demo', *(listing + ('%y\\t%f\\t%l\\t%T@\\n',)))
 
     def test_the_modules_install_is_not_a_release(self):
         home = ROOT + '/tt/Modules'

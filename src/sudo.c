@@ -390,6 +390,15 @@ static int is_module_template(const char *p)
     return is_module_file(p) && slash != NULL && streq(slash + 1, MODULE_TEMPLATE_NAME);
 }
 
+/* <module root>/<vendor>/<tool>/<version>: a module file that is not one of the templates. */
+static int is_version_module_file(const char *p)
+{
+    const char *slash = strrchr(p, '/');
+
+    return is_module_file(p) && slash != NULL && !streq(slash + 1, MODULE_TEMPLATE_NAME) &&
+           !streq(slash + 1, "commonModuleFile");
+}
+
 /* ------------------------------------------------------------------------ */
 /* Remote command lines                                                      */
 /*                                                                           */
@@ -607,7 +616,7 @@ static void v_chmod(const char **w, size_t n, int where, struct vec *o)
 
 /*
  * chown -R <user>:<group> <release dir>
- * chown -h INSTALL_OWNER:<group> <vendor or tool dir | module template>  first install
+ * chown -h INSTALL_OWNER:<group> <vendor or tool dir | module file>
  */
 static void v_chown(const char **w, size_t n, int where, struct vec *o)
 {
@@ -622,20 +631,20 @@ static void v_chown(const char **w, size_t n, int where, struct vec *o)
     } else {
         if (strncmp(w[2], INSTALL_OWNER ":", strlen(INSTALL_OWNER ":")) != 0)
             deny("chown -h owner must be %s:<group>: %s", INSTALL_OWNER, w[2]);
-        if (!is_install_parent(w[3]) && !is_module_template(w[3]))
+        if (!is_install_parent(w[3]) && !is_module_file(w[3]))
             deny("chown -h path must be a <vendor> or <vendor>/<tool> directory under %s or %s, "
-                 "or %s/<vendor>/<tool>/%s: %s",
-                 MANAGED_ROOT, MODULE_ROOT, MODULE_ROOT, MODULE_TEMPLATE_NAME, w[3]);
+                 "or %s/<vendor>/<tool>/<module file>: %s",
+                 MANAGED_ROOT, MODULE_ROOT, MODULE_ROOT, w[3]);
     }
     push_all(w, n, o);
 }
 
-/* The one output format cadinstall asks find for: type, name, link target. */
-#define FIND_LIST_FORMAT "%y\\t%f\\t%l\\n"
+/* The one output format cadinstall asks find for: type, name, link target, mtime. */
+#define FIND_LIST_FORMAT "%y\\t%f\\t%l\\t%T@\\n"
 
 /*
  * find <release dir> -type d -exec /usr/bin/chmod <mode> {} +
- * find <tool dir | module dir> -mindepth 1 -maxdepth 1 -printf '%y\t%f\t%l\n'
+ * find <tool dir | module dir> -mindepth 1 -maxdepth 1 -printf '%y\t%f\t%l\t%T@\n'
  *
  * For a local install cadinstall's text wrapping also puts this helper's own
  * path in front of the inner chmod. That is accepted and dropped: find is
@@ -1128,7 +1137,8 @@ static const char *enter_staged_source(const char *src, int want_dir)
             deny("staged source must be a directory: %s", src);
     } else {
         if (!S_ISREG(st.st_mode) || st.st_size > MAX_METADATA_BYTES)
-            deny("staged metadata must be a small regular file: %s", src);
+            deny("staged file must be a regular file of at most %d bytes: %s",
+                 MAX_METADATA_BYTES, src);
     }
     return xasprintf("./%s", base);
 }
@@ -1190,6 +1200,8 @@ static const char *checked_rsync_path(const char *value, const struct rsync_dest
  *        the completion metadata file
  *   -avp <stage>/.commonModuleFile [host:]<module root>/<vendor>/<tool>/.commonModuleFile
  *        the template generated on a first install (never overwrites one)
+ *   -avp <stage>/<version> [host:]<module root>/<vendor>/<tool>/<version>
+ *        a version's own modulefile (--modulefile); never a template
  *
  * Anything else (-e, --files-from, a second source, a remote source, ...) is
  * refused. rsync is always told to strip setuid/setgid from files.
@@ -1266,10 +1278,11 @@ static void v_rsync(const char **w, size_t n, int where, struct vec *o)
     } else if (streq(w[1], "-avp")) {
         if (chmod_opt || exclude_opt || chown_opt || rsync_path)
             deny("rsync -avp takes no other options");
-        if (dest.trailing_slash || (!is_metadata_file(dest.path) && !is_module_template(dest.path)))
-            deny("rsync destination must be %s/<vendor>/<tool>/<version>/%s or "
-                 "%s/<vendor>/<tool>/%s: %s", MANAGED_ROOT, METADATA_NAME,
-                 MODULE_ROOT, MODULE_TEMPLATE_NAME, w[i + 1]);
+        if (dest.trailing_slash || (!is_metadata_file(dest.path) && !is_module_template(dest.path) &&
+                                    !is_version_module_file(dest.path)))
+            deny("rsync destination must be %s/<vendor>/<tool>/<version>/%s, "
+                 "%s/<vendor>/<tool>/%s or %s/<vendor>/<tool>/<version>: %s", MANAGED_ROOT,
+                 METADATA_NAME, MODULE_ROOT, MODULE_TEMPLATE_NAME, MODULE_ROOT, w[i + 1]);
 
         push(o, "-avp");
         /* A generated template only fills a gap; an existing one is never replaced. */

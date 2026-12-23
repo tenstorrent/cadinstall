@@ -419,6 +419,27 @@ def _on_host(dest_host, command):
     return "/usr/bin/ssh %s %s" % (dest_host, shlex.quote(command))
 
 
+def _find_entries(path, dest_host):
+    """{name: (type, link_target, mtime)} for the entries of path, or None if it cannot be read."""
+    command = "/usr/bin/find %s -mindepth 1 -maxdepth 1 -printf %s" % (
+        shlex.quote(path), shlex.quote("%y\\t%f\\t%l\\t%T@\\n"))
+    status, output = run_command_with_output(_on_host(dest_host, command),
+                                             log_stdout=False, force_run=True)
+    if status != 0:
+        return None
+    entries = {}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4:
+            continue
+        entry_type, name, target, mtime = fields
+        try:
+            entries[name] = (entry_type, target, float(mtime))
+        except ValueError:
+            continue
+    return entries
+
+
 def list_directory_entries(path, dest_host):
     """
     The entries of path as {name: (type, link_target)}, or None if it cannot be read.
@@ -427,20 +448,24 @@ def list_directory_entries(path, dest_host):
     is the raw symlink target ('' for anything else). One find call lists the
     whole directory, so a remote directory costs a single ssh round trip.
     """
-    command = "/usr/bin/find %s -mindepth 1 -maxdepth 1 -printf %s" % (
-        shlex.quote(path), shlex.quote("%y\\t%f\\t%l\\n"))
-    status, output = run_command_with_output(_on_host(dest_host, command),
-                                             log_stdout=False, force_run=True)
-    if status != 0:
+    entries = _find_entries(path, dest_host)
+    if entries is None:
         return None
-    entries = {}
-    for line in output.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 3:
-            continue
-        entry_type, name, target = fields
-        entries[name] = (entry_type, target)
-    return entries
+    return dict((name, (entry_type, target)) for name, (entry_type, target, _) in entries.items())
+
+
+def release_install_times(tool_dir, dest_host):
+    """
+    {version: mtime} for the release directories in tool_dir, or None if it cannot be read.
+
+    The completion metadata is the last thing written into a release, so the
+    directory's mtime is when that version finished installing.
+    """
+    entries = _find_entries(tool_dir, dest_host)
+    if entries is None:
+        return None
+    return dict((name, mtime) for name, (entry_type, _, mtime) in entries.items()
+                if entry_type == 'd' and not name.startswith('.'))
 
 
 def find_modulefile_template(module_dir, dest_host):
@@ -1161,17 +1186,126 @@ def write_modulefile_template(vendor, tool, dest_host, group):
     return 0
 
 
-def install_module_files(vendor, tool, version, dest_host, group=None):
+MAX_MODULEFILE_BYTES = 1024 * 1024
+
+
+def check_modulefile(path):
+    """
+    Why the --modulefile at path cannot be installed, or None when it can.
+
+    It has to be a readable, non-empty regular file of at most 1 MiB (the
+    setuid helper's limit for a staged file) that starts with the #%Module
+    cookie, without which module refuses to load it.
+    """
+    if not os.path.isfile(path):
+        return "%s is not a regular file" % path
+    if not os.access(path, os.R_OK):
+        return "%s is not readable" % path
+    size = os.path.getsize(path)
+    if size == 0:
+        return "%s is empty" % path
+    if size > MAX_MODULEFILE_BYTES:
+        return "%s is larger than %d bytes" % (path, MAX_MODULEFILE_BYTES)
+    with open(path, "rb") as handle:
+        if not handle.read(len(b"#%Module")) == b"#%Module":
+            return "%s does not start with #%%Module" % path
+    return None
+
+
+def _resolve_module_entry(entries, name):
+    """
+    The regular file in the module directory that name resolves to, or None.
+
+    Only symlinks to a name in the same directory are followed, since those are
+    the only links the setuid helper can recreate.
+    """
+    seen = set()
+    while name in entries and name not in seen:
+        seen.add(name)
+        entry_type, target = entries[name]
+        if entry_type == 'f':
+            return name
+        if entry_type != 'l':
+            return None
+        target = os.path.normpath(target)
+        if "/" in target or target in (".", ".."):
+            return None
+        name = target
+    return None
+
+
+def inherited_modulefile(module_entries, install_times, version):
+    """
+    How <module_dir>/<version> inherits the modulefile of the most recently
+    installed other version, as (action, name), or None when no version has a
+    modulefile to inherit.
+
+      * ('symlink', template) when that version uses a template, so later
+        edits to the template keep reaching every version;
+      * ('hardlink', name) when that version has its own modulefile (from
+        --modulefile), so removing one version never changes another.
+    """
+    newest_first = sorted((v for v in install_times if v != version),
+                          key=lambda v: install_times[v], reverse=True)
+    for other in newest_first:
+        source = _resolve_module_entry(module_entries, other)
+        if source is None:
+            continue
+        if source in MODULEFILE_TEMPLATE_NAMES:
+            return ('symlink', source)
+        return ('hardlink', source)
+    return None
+
+
+def copy_version_modulefile(path, module_file, dest_host, group):
+    """
+    Install the --modulefile at path as module_file (0644, cadtools:<group>).
+
+    Staged in TMPDIR and copied by rsync as cadtools, like the metadata file.
+
+    Returns:
+        0 on success, non-zero on failure.
+    """
+    remote_prefix = "" if check_same_host(dest_host) == 0 else "%s:" % dest_host
+    stage = tempfile.mkdtemp(prefix=".cadinstall.modulefile.%s.%d." % (getpass.getuser(), os.getpid()),
+                             dir=tempfile.gettempdir())
+    try:
+        os.chmod(stage, 0o755)
+        staged = os.path.join(stage, os.path.basename(module_file))
+        shutil.copyfile(path, staged)
+        os.chmod(staged, 0o644)
+        status = run_command("/usr/bin/rsync -avp %s %s%s" % (staged, remote_prefix, module_file))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    if status != 0:
+        logger.error("Failed to copy %s to %s on %s" % (path, module_file, dest_host))
+        return status
+
+    owner_group = shell_owner_group(cadtools_user, group)
+    status = run_command(_on_host(dest_host, "/usr/bin/chown -h %s %s" % (owner_group, shlex.quote(module_file))))
+    if status != 0:
+        logger.error("Failed to give %s owner %s:%s on %s" % (module_file, cadtools_user, group, dest_host))
+    return status
+
+
+def install_module_files(vendor, tool, version, dest_host, group=None, modulefile=None):
     """
     Install module files for the given vendor/tool/version.
-    Creates <module_dir>/<version> as a symlink to the tool's template:
-    .commonModuleFile when it exists, otherwise commonModuleFile. A tool with
-    neither gets a generated .commonModuleFile.
+
+    <module_dir>/<version> becomes, in order of preference:
+      * a copy of modulefile (--modulefile), leaving the tool's template alone;
+      * the modulefile of the most recently installed other version, inherited
+        as described in inherited_modulefile();
+      * a symlink to the tool's template: .commonModuleFile when it exists,
+        otherwise commonModuleFile. A tool with neither gets a generated
+        .commonModuleFile.
 
     Args:
-        dest_host: The host with write access to /tools_vendor (from siteHash)
-        group:     Group that owns created directories and a generated
-                   template (default dest_group)
+        dest_host:  The host with write access to /tools_vendor (from siteHash)
+        group:      Group that owns created directories, a generated template
+                    and a copied modulefile (default dest_group)
+        modulefile: Local path of this version's own modulefile, already
+                    accepted by check_modulefile()
     """
     logger.info("Installing module files for %s/%s/%s on %s ..." % (vendor, tool, version, dest_host))
     group = group or dest_group
@@ -1208,23 +1342,48 @@ def install_module_files(vendor, tool, version, dest_host, group=None):
             else:
                 logger.info("Removed existing module file: %s" % module_file)
     
-    template = find_modulefile_template(module_dir, dest_host)
-    if template is not None:
-        logger.info("Using modulefile template %s/%s" % (module_dir, template))
-    else:
-        template = MODULEFILE_TEMPLATE_NAMES[0]
+    if modulefile:
         if lib.my_globals.get_pretend():
-            logger.info("Pretend mode: would generate the default modulefile template %s/%s"
-                        % (module_dir, template))
-        elif write_modulefile_template(vendor, tool, dest_host, group) != 0:
-            return 1
+            logger.info("Pretend mode: would install %s as %s" % (modulefile, module_file))
+        else:
+            status = copy_version_modulefile(modulefile, module_file, dest_host, group)
+            if status != 0:
+                return status
+        description = "copy of %s" % modulefile
+    else:
+        tool_dir = "%s/%s/%s" % (dest, vendor, tool)
+        inherited = inherited_modulefile(list_directory_entries(module_dir, dest_host) or {},
+                                         release_install_times(tool_dir, dest_host) or {},
+                                         version)
+        if inherited is not None:
+            action, source = inherited
+            logger.info("Inheriting the modulefile of the most recently installed version: %s/%s"
+                        % (module_dir, source))
+        else:
+            action, source = 'symlink', find_modulefile_template(module_dir, dest_host)
+            if source is not None:
+                logger.info("Using modulefile template %s/%s" % (module_dir, source))
+            else:
+                source = MODULEFILE_TEMPLATE_NAMES[0]
+                if lib.my_globals.get_pretend():
+                    logger.info("Pretend mode: would generate the default modulefile template %s/%s"
+                                % (module_dir, source))
+                elif write_modulefile_template(vendor, tool, dest_host, group) != 0:
+                    return 1
 
-    # The setuid helper accepts `ln -sfn <name> <module file>` for any single
-    # name beside the link; `ln -sf` is limited to commonModuleFile.
-    ln_status = run_command(_on_host(dest_host, "/usr/bin/ln -sfn %s %s" % (template, module_file)))
-    if ln_status != 0:
-        logger.error("Failed to create module symlink: %s" % module_file)
-        return ln_status
+        # The setuid helper accepts `ln -sfn <name> <module file>` for any single
+        # name beside the link, and `ln -f` between two files of one module directory.
+        if action == 'symlink':
+            command = "/usr/bin/ln -sfn %s %s" % (shlex.quote(source), shlex.quote(module_file))
+            description = "symlink to %s" % source
+        else:
+            command = "/usr/bin/ln -f %s %s" % (shlex.quote("%s/%s" % (module_dir, source)),
+                                                shlex.quote(module_file))
+            description = "hard link to %s" % source
+        ln_status = run_command(_on_host(dest_host, command))
+        if ln_status != 0:
+            logger.error("Failed to create modulefile %s (%s)" % (module_file, description))
+            return ln_status
     
     # test -e follows the symlink, so a link to a missing template fails here
     # (test -L would pass for a dangling link).
@@ -1240,7 +1399,7 @@ def install_module_files(vendor, tool, version, dest_host, group=None):
                          "symlink)" % (module_file, dest_host))
             return verify_status
         
-        logger.info("Created module symlink: %s -> %s" % (module_file, template))
+        logger.info("Created modulefile %s (%s)" % (module_file, description))
     
     return 0
 

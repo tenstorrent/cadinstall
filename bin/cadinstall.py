@@ -136,6 +136,7 @@ install_parser.add_argument('--addlink', dest="link", required=False, help='The 
 install_parser.add_argument('--sites', type=str, required=False, help='Comma-separated list of sites to install the tool to. Valid values: aus, yyz. If not specified, installs to all sites')
 install_parser.add_argument('--group', dest="group", default=dest_group, help='The group to own the destination directory, replacing the default from tool_defs (default: %s). Quote names that contain spaces, e.g. --group "domain users"' % dest_group)
 install_parser.add_argument('--skip-modules', dest="skip_modules", action='store_true', help='Skip module file installation (useful when permissions are insufficient)')
+install_parser.add_argument('--modulefile', dest="modulefile", required=False, help='A modulefile for this version, installed as <modulefiles>/<vendor>/<tool>/<version> without changing the tool\'s template. Later versions installed without --modulefile inherit it')
 install_parser.add_argument('--comment', dest="comment", required=False, help='Release details recorded in .cadinstall.metadata (e.g. triggering user, pipeline URL, release notes link). Quote the value if it contains spaces')
 
 # --- addlink subcommand (gated by disabled_subcommands in tool_defs.py) ---
@@ -270,6 +271,19 @@ def main():
             install_parser.print_help()
             sys.exit(1)
 
+        modulefile = args.modulefile if hasattr(args, 'modulefile') and args.modulefile else None
+        if modulefile:
+            if hasattr(args, 'skip_modules') and args.skip_modules:
+                logger.error("--modulefile cannot be combined with --skip-modules")
+                sys.exit(1)
+            modulefile = os.path.abspath(modulefile)
+            problem = check_modulefile(modulefile)
+            if problem:
+                logger.error("Modulefile precheck failed: %s" % problem)
+                logger.error("Aborting installation to ALL sites. No changes have been made.")
+                sys.exit(1)
+            logger.info("Version modulefile: %s" % modulefile)
+
         # Validate an optional post-exec script before any other precheck, and
         # before anything is created. A bad script must fail here, not after
         # the release has been copied.
@@ -391,7 +405,7 @@ def main():
                 # Install module files unless --skip-modules was specified
                 if not (hasattr(args, 'skip_modules') and args.skip_modules):
                     module_status = install_module_files(vendor, tool, version, dest_host,
-                                                         group=group)
+                                                         group=group, modulefile=modulefile)
                     if module_status != 0:
                         logger.error("Module file installation failed for %s. Use --skip-modules to bypass." % site)
                         sys.exit(1)
