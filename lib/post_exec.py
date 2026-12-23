@@ -50,8 +50,12 @@ _DEFAULT_ALLOWED_FILE = os.path.realpath(
 # Whole line, after stripping. Hyphen is last so it is literal.
 # '*' and '?' are path globs. They are expanded by the installer, not by a shell.
 _LINE_RE = re.compile(r'^[A-Za-z0-9_./:+*? -]+$')
-# One path component under ./. No leading dot, so '..' cannot match.
+# One path component under ./. A dot-file name is allowed but cannot hold a
+# glob, so a wildcard never matches a dot-file. '.' and '..' are refused, and
+# so are cadinstall's own files (.cadinstall.metadata, the post-exec script).
 _COMPONENT_RE = re.compile(r'^[A-Za-z0-9_*?][A-Za-z0-9._+*?-]*$')
+_DOT_COMPONENT_RE = re.compile(r'^\.[A-Za-z0-9._+-]+$')
+_RESERVED_PREFIX = '.cadinstall'
 _NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]{0,31}$')
 _MODE_RE = re.compile(r'^[0-7]{3,4}$')
 _HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.-]*$')
@@ -88,6 +92,7 @@ rel = sys.argv[2]
 kind = sys.argv[3] if len(sys.argv) > 3 else "chown"
 recursive = (len(sys.argv) > 4 and sys.argv[4] == "1")
 component_re = re.compile(r"^[A-Za-z0-9_*?][A-Za-z0-9._+*?-]*$")
+dot_component_re = re.compile(r"^\.[A-Za-z0-9._+-]+$")
 
 def die(code, message):
     sys.stderr.write(message + "\n")
@@ -102,7 +107,9 @@ def parts_of(value):
     if not parts:
         die(2, "illegal relative path")
     for part in parts:
-        if part in ("", ".", "..") or (not component_re.match(part)):
+        if part in ("", ".", "..") or part.startswith(".cadinstall"):
+            die(2, "illegal relative path")
+        if not (component_re.match(part) or dot_component_re.match(part)):
             die(2, "illegal relative path")
     return parts
 
@@ -436,7 +443,9 @@ def _pattern_parts(relpath):
             raise PostExecError(
                 "path must stay under ./ and must not contain '..': %s" % relpath
             )
-        if not _COMPONENT_RE.match(part):
+        if part.startswith(_RESERVED_PREFIX):
+            raise PostExecError("refusing to change a file cadinstall manages: %s" % relpath)
+        if not (_COMPONENT_RE.match(part) or _DOT_COMPONENT_RE.match(part)):
             raise PostExecError(
                 "path must stay under ./ and must not contain '..': %s" % relpath
             )

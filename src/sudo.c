@@ -832,7 +832,13 @@ static int is_in_release(const char *p)
     return release_tree_depth(p) >= 3;
 }
 
-/* ./ or ./a/b with post-exec's component rule (globs allowed, no leading dot). */
+/* .cadinstall.metadata and the post-exec script are cadinstall's own files. */
+#define POST_EXEC_RESERVED_PREFIX ".cadinstall"
+
+/*
+ * ./ or ./a/b with post-exec's component rule: globs allowed; a dot-file name
+ * is allowed but holds no glob; '.', '..' and .cadinstall* are refused.
+ */
 static int valid_post_exec_relpath(const char *s)
 {
     const char *p;
@@ -844,12 +850,22 @@ static int valid_post_exec_relpath(const char *s)
     p = s + 2;
     for (;;) {
         const char *end = strchrnul(p, '/');
+        size_t len = (size_t)(end - p);
+        const char *allowed = "._+*?-";
         const char *c;
 
-        if (end == p || !(is_alnum((unsigned char)*p) || in_set((unsigned char)*p, "_*?")))
+        if (len == 0)
             return 0;
+        if (*p == '.') {
+            if (len == 1 || (len == 2 && p[1] == '.') ||
+                strncmp(p, POST_EXEC_RESERVED_PREFIX, strlen(POST_EXEC_RESERVED_PREFIX)) == 0)
+                return 0;
+            allowed = "._+-";
+        } else if (!(is_alnum((unsigned char)*p) || in_set((unsigned char)*p, "_*?"))) {
+            return 0;
+        }
         for (c = p; c < end; c++) {
-            if (!is_alnum((unsigned char)*c) && !in_set((unsigned char)*c, "._+*?-"))
+            if (!is_alnum((unsigned char)*c) && !in_set((unsigned char)*c, allowed))
                 return 0;
         }
         if (*end == '\0')
@@ -932,6 +948,8 @@ static void v_post_exec_sudo(const char **w, size_t n, int where, struct vec *o)
         if (!is_in_release(w[i]))
             deny("sudo %s path must be inside %s/<vendor>/<tool>/<version>: %s",
                  kind, MANAGED_ROOT, w[i]);
+        if (strstr(w[i], "/" POST_EXEC_RESERVED_PREFIX) != NULL)
+            deny("sudo %s must not change a file cadinstall manages: %s", kind, w[i]);
     }
     push_all(w, n, o);
 }

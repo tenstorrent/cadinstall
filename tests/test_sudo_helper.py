@@ -464,6 +464,31 @@ class TestAbuseIsRefused(HelperTestCase):
             with self.subTest(case=case):
                 self.refused(SSH, HOST, case)
 
+    def test_post_exec_dot_files(self):
+        launcher, payload = gen_post_exec_check.capture()
+        quote = lib.post_exec.shlex.quote
+
+        def check(relpath):
+            return ' '.join(quote(word) for word in
+                            ['/usr/bin/python3', '-c', launcher, payload, RELEASE, relpath, 'chmod', '0'])
+
+        for relpath in ('./bin/.sudo', './.hidden', './.config/tool.cfg', './bin/...x'):
+            with self.subTest(relpath=relpath):
+                self.allowed(SSH, HOST, check(relpath))
+        self.allowed(SSH, HOST, '/usr/bin/sudo -n /usr/bin/chmod 4755 %s/bin/.sudo' % RELEASE)
+        self.allowed(SSH, HOST, '/usr/bin/sudo -n /usr/bin/chown -h cadtools:vendor_tools %s/bin/.sudo'
+                     % RELEASE)
+
+        for relpath in ('./.', './..', './bin/.', './bin/..', './../x', './.*', './bin/.s?do',
+                        './.cadinstall.metadata', './.cadinstall.post-exec.sh', './bin/.cadinstallx'):
+            with self.subTest(relpath=relpath):
+                self.refused(SSH, HOST, check(relpath))
+        for target in ('.cadinstall.metadata', 'sub/.cadinstall.post-exec.sh'):
+            with self.subTest(target=target):
+                self.refused(SSH, HOST, '/usr/bin/sudo -n /usr/bin/chmod 644 %s/%s' % (RELEASE, target))
+                self.refused(SSH, HOST, '/usr/bin/sudo -n /usr/bin/chown -h cadtools %s/%s'
+                             % (RELEASE, target))
+
     def test_post_exec_can_be_compiled_out(self):
         self.refused(SSH, HOST, '/usr/bin/sudo -n /usr/bin/chmod 755 ' + RELEASE,
                      helper=self.no_post_exec)
