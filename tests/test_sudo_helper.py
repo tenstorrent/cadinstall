@@ -227,6 +227,21 @@ class TestCadinstallCommandsAreAccepted(HelperTestCase):
                                 for c in commands))
             self.assertTrue(any('/bin/test -e ' + MODULES + '/FOSS/demo/1.0' in c for c in commands))
 
+    def test_release_copy_options(self):
+        for same_host in (False, True):
+            for default_excludes in (True, False):
+                lib.my_globals.set_force(True)
+                with self.through_helper(same_host=same_host) as calls:
+                    lib.install.install_tool('FOSS', 'demo', '1.0', self.src, 'domain users', HOST,
+                                             RELEASE, excludes=['*.log', 'tests/data/', 'a b'],
+                                             default_excludes=default_excludes)
+                self.assert_all_accepted(calls, at_least=3)
+                copy = [c for c, _ in calls if c.startswith('/usr/bin/rsync -av ')]
+                self.assertEqual(len(copy), 1)
+                self.assertIn('--delete', copy[0])
+                self.assertIn("--exclude='a b'", copy[0])
+                self.assertEqual('--exclude-from=' in copy[0], default_excludes)
+
     def test_version_modulefile_commands(self):
         modulefile = os.path.join(tempfile.mkdtemp(dir=self.tmp), 'demo.tcl')
         with open(modulefile, 'w') as handle:
@@ -354,8 +369,17 @@ class TestWhatTheHelperRuns(HelperTestCase):
             '--chown=cadtools:cadtools', self.src + '/', RELEASE + '/')
         self.assertEqual(cwd, self.src)
         self.assertEqual(argv, [
-            RSYNC, '-av', TREE_CHMOD, '--exclude-from=' + EXCLUDE_LIST,
-            '--exclude=/.cadinstall.metadata', '--chown=cadtools:cadtools', '--', './',
+            RSYNC, '-av', TREE_CHMOD, '--exclude=/.cadinstall.metadata',
+            '--exclude-from=' + EXCLUDE_LIST, '--chown=cadtools:cadtools', '--', './',
+            RELEASE + '/'])
+
+    def test_metadata_exclude_comes_before_the_callers_rules(self):
+        _, argv = self.allowed(
+            RSYNC, '-av', '--chmod=a=rX,u+w,Dg+s', '--delete', '--exclude=*.log',
+            '--exclude=tests/data/', '--chown=cadtools:cadtools', self.src + '/', RELEASE + '/')
+        self.assertEqual(argv, [
+            RSYNC, '-av', TREE_CHMOD, '--exclude=/.cadinstall.metadata', '--exclude=*.log',
+            '--exclude=tests/data/', '--delete', '--chown=cadtools:cadtools', '--', './',
             RELEASE + '/'])
 
     def test_remote_release_copy_keeps_the_checked_rsync_path(self):
@@ -560,6 +584,29 @@ class TestAbuseIsRefused(HelperTestCase):
             with self.subTest(case=case):
                 self.refused(*case)
 
+    def test_exclude_and_delete(self):
+        cases = [
+            self._rsync_copy('--exclude=!'),                 # clears the metadata exclude
+            self._rsync_copy('--exclude=!foo'),
+            self._rsync_copy('--exclude=+ /.cadinstall.metadata'),
+            self._rsync_copy('--exclude=- x'),
+            self._rsync_copy('--exclude=+,x'),
+            self._rsync_copy('--exclude='),
+            self._rsync_copy('--exclude=' + 'x' * 257),
+            self._rsync_copy(*['--exclude=p%d' % i for i in range(33)]),
+            self._rsync_copy('--delete', '--delete'),
+            self._rsync_copy('--delete-excluded'),
+            self._rsync_copy('--del'),
+            (RSYNC, '-rptv', '--delete', self.src, ROOT + '/FOSS/demo/'),
+            (RSYNC, '-avp', '--exclude=x', self.src + '/bin/tool', RELEASE + '/.cadinstall.metadata'),
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.refused(*case)
+        self.allowed(*self._rsync_copy(*['--exclude=p%d' % i for i in range(32)]))
+        self.allowed(RSYNC, '-av', '--chmod=a=rX,u+w,Dg+s', '--chown=cadtools:cadtools',
+                     self.src + '/', RELEASE + '/')                # no default exclude list
+
     def test_version_modulefile_rules_are_narrow(self):
         staged = os.path.join(tempfile.mkdtemp(prefix='stage.', dir=self.tmp), '2.0')
         with open(staged, 'w') as handle:
@@ -633,9 +680,9 @@ class TestOnDisk(HelperTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
-    def _copy(self, src, **kwargs):
+    def _copy(self, src, extra=(), **kwargs):
         return self.live_ok(
-            RSYNC, '-av', '--chmod=a=rX,u+w,Dg+s', '--exclude-from=' + EXCLUDE_LIST,
+            RSYNC, '-av', '--chmod=a=rX,u+w,Dg+s', '--exclude-from=' + EXCLUDE_LIST, *extra,
             '--chown=%s:%s' % (self.user, self.group), src + '/', self.release + '/', **kwargs)
 
     def test_release_copy_strips_setuid_and_keeps_the_real_metadata(self):
@@ -703,6 +750,37 @@ class TestOnDisk(HelperTestCase):
         self.live_ok('/usr/bin/rm', '-rf', self.release)
         self.assertFalse(os.path.lexists(link))
         self.assertFalse(os.path.exists(self.release))
+
+    def test_force_reinstall_replaces_the_release_but_keeps_its_metadata(self):
+        src = os.path.join(self.stage, 'tree')
+        shutil.copytree(self.src, src)
+        for name in ('stale.txt', '.cadinstall.metadata'):
+            with open(os.path.join(src, name), 'w') as handle:
+                handle.write('from the source\n')
+        self.live_ok('/usr/bin/mkdir', '-p', os.path.dirname(self.release))
+        self.live_ok(RSYNC, '-rptv', self.staged_release, os.path.dirname(self.release) + '/')
+        self._copy(src)
+        self.assertTrue(os.path.exists(os.path.join(self.release, 'stale.txt')))
+
+        os.remove(os.path.join(src, 'stale.txt'))
+        self._copy(src, extra=('--delete',))
+        self.assertFalse(os.path.exists(os.path.join(self.release, 'stale.txt')))
+        self.assertTrue(os.path.exists(os.path.join(self.release, 'bin', 'tool')))
+        with open(os.path.join(self.release, '.cadinstall.metadata')) as handle:
+            self.assertEqual(handle.read(), "Installed by: someone\n")
+
+    def test_exclude_options_on_disk(self):
+        src = os.path.join(self.stage, 'tree')
+        shutil.copytree(self.src, src)
+        os.makedirs(os.path.join(src, '__pycache__'))
+        os.makedirs(os.path.join(src, 'tests', 'data'))
+        self.live_ok('/usr/bin/mkdir', '-p', self.release)
+        self.live_ok(RSYNC, '-av', '--chmod=a=rX,u+w,Dg+s',
+                     '--exclude=tests/data/', '--chown=%s:%s' % (self.user, self.group),
+                     src + '/', self.release + '/')
+        self.assertTrue(os.path.isdir(os.path.join(self.release, '__pycache__')))
+        self.assertTrue(os.path.isdir(os.path.join(self.release, 'tests')))
+        self.assertFalse(os.path.exists(os.path.join(self.release, 'tests', 'data')))
 
     def test_first_install_tree_and_template(self):
         vendor = os.path.join(self.live_root, 'V' + self._testMethodName)

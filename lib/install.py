@@ -158,12 +158,58 @@ def apply_install_permissions(dest, dest_host, group):
             logger.warning("Could not fully apply install permissions with: %s" % command)
 
 
-def install_tool(vendor, tool, version, src, group, dest_host, dest):
+MAX_EXCLUDE_PATTERNS = 32
+MAX_EXCLUDE_LEN = 256
+
+
+def check_exclude_pattern(pattern):
+    """
+    Why an install --exclude pattern cannot be used, or None when it can.
+
+    These are the setuid helper's rules: rsync still reads "+ " and "- "
+    prefixes on --exclude and "!" clears every earlier rule, so a pattern may
+    only ever exclude more from the source.
+    """
+    if not pattern or len(pattern) > MAX_EXCLUDE_LEN:
+        return "an exclude pattern must be 1 to %d characters: %r" % (MAX_EXCLUDE_LEN, pattern)
+    if pattern.startswith("!"):
+        return "an exclude pattern cannot start with '!': %r" % pattern
+    if pattern[0] in "+-" and pattern[1:2] in (" ", ","):
+        return "an exclude pattern cannot start with an rsync rule prefix ('+ ', '- '): %r" % pattern
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in pattern):
+        return "an exclude pattern cannot contain control characters: %r" % pattern
+    return None
+
+
+def release_copy_options(excludes=(), default_excludes=True, delete=False):
+    """
+    The rsync options that copy a release.
+
+    etc/rsync_exclude_list.txt applies unless default_excludes is False, then
+    each of excludes is added. delete (install --force) removes entries of an
+    existing version directory that are no longer in the source; the setuid
+    helper always excludes .cadinstall.metadata, which also keeps it from
+    being deleted.
+    """
+    options = ["-av", "--chmod=%s" % rsync_chmod]
+    if default_excludes:
+        options.append("--exclude-from=%s" % rsync_exclude_file)
+    options.extend("--exclude=%s" % shlex.quote(pattern) for pattern in excludes)
+    if delete:
+        options.append("--delete")
+    return " ".join(options)
+
+
+def install_tool(vendor, tool, version, src, group, dest_host, dest, excludes=(),
+                 default_excludes=True):
     """
     Install a tool to the specified destination.
     
     Args:
-        dest_host: The host with write access to /tools_vendor (from siteHash)
+        dest_host:        The host with write access to /tools_vendor (from siteHash)
+        excludes:         Extra rsync exclude patterns (install --exclude)
+        default_excludes: Apply etc/rsync_exclude_list.txt (False with
+                          install --no-default-excludes)
 
     Note:
         The caller (install subcommand) validates that the destination does not
@@ -171,6 +217,10 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
         The destination directory is also pre-created by write_metadata so the
         deletion metadata is in place before anything is copied in, so this
         function intentionally does not re-run check_dest here.
+
+        With --force the destination may already hold an earlier copy of the
+        version. rsync then runs with --delete, so the result is the source
+        tree and nothing left over from before.
     """
     check_src(src)
 
@@ -186,10 +236,11 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
     # rejects that combination ("--groupmap conflicts with prior --chown").
     # Quote user:group so --group values like "domain users" stay one argument.
     owner_group = shell_owner_group(cadtools_user, group)
+    options = release_copy_options(excludes, default_excludes, delete=lib.my_globals.get_force())
     if check_same_host(dest_host) == 0:
         command = (
             "%s %s --chown=%s %s/ %s/"
-            % (rsync, rsync_options, owner_group, src, dest)
+            % (rsync, options, owner_group, src, dest)
         )
     else:
         # Different host - use SSH rsync. chmod the dest dir that mkdir creates
@@ -199,7 +250,7 @@ def install_tool(vendor, tool, version, src, group, dest_host, dest):
             "--rsync-path=\'%s -p %s && /usr/bin/chmod %s %s && %s\' %s/ %s:%s/"
             % (
                 rsync,
-                rsync_options,
+                options,
                 owner_group,
                 mkdir,
                 dest,
@@ -589,7 +640,7 @@ class DeletePlan(object):
         return lines
 
 
-def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False):
+def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False, assume_yes=False):
     """
     Delete vendor/tool/version from one site.
 
@@ -597,16 +648,16 @@ def delete_tool(vendor, tool, version, dest_host, dest, remove_links=False):
         0 on success, exits the program on any failure.
     """
     return delete_from_sites(vendor, tool, version, [(dest_host, dest_host, dest)],
-                             remove_links=remove_links)
+                             remove_links=remove_links, assume_yes=assume_yes)
 
 
-def delete_from_sites(vendor, tool, version, targets, remove_links=False):
+def delete_from_sites(vendor, tool, version, targets, remove_links=False, assume_yes=False):
     """
     Delete vendor/tool/version from every (site, dest_host, dest) in targets.
 
     Every site is checked before anything is removed, and one confirmation
-    covers all of them, so a check that fails on one site cannot leave the
-    version deleted on another.
+    covers all of them (none with assume_yes), so a check that fails on one
+    site cannot leave the version deleted on another.
 
     Returns:
         0 on success, exits the program on any failure.
@@ -617,7 +668,7 @@ def delete_from_sites(vendor, tool, version, targets, remove_links=False):
         plans.append(check_delete(vendor, tool, version, dest_host, dest,
                                   remove_links=remove_links))
 
-    if confirm_delete(plans):
+    if confirm_delete(plans, assume_yes=assume_yes):
         for (site, _, dest), plan in zip(targets, plans):
             logger.info("Deleting %s from %s ..." % (dest, site))
             execute_delete(plan)
@@ -867,13 +918,14 @@ def check_delete(vendor, tool, version, dest_host, dest, remove_links=False):
                       has_module_file)
 
 
-def confirm_delete(plans):
+def confirm_delete(plans, assume_yes=False):
     """
     Ask once, for every site, for the interactive "DELETE" confirmation.
 
     In pretend mode the plans are reported instead and False is returned, so
-    nothing is removed. Returns True once the user has confirmed; exits the
-    program when the confirmation is refused.
+    nothing is removed. Returns True once the user has confirmed, or straight
+    away with assume_yes (delete --yes); exits the program when the
+    confirmation is refused.
     """
     if lib.my_globals.get_pretend():
         logger.info("Pretend mode: all conditions are met. In a real run the user "
@@ -891,6 +943,10 @@ def confirm_delete(plans):
         for line in plan.describe():
             logger.info("  %s" % line)
     logger.info("")
+    if assume_yes:
+        logger.info("--yes specified: skipping the DELETE confirmation.")
+        logger.info("=" * 70)
+        return True
     logger.info("Type DELETE (all caps) to confirm: ")
     logger.info("=" * 70)
 

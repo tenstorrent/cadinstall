@@ -342,6 +342,31 @@ class TestDeleteTool(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(other, "1.0")))
         self.assertFalse(os.path.lexists(os.path.join(self.module_dir, "1.0")))
 
+    def test_yes_skips_the_confirmation(self):
+        self.install("1.0")
+        self.install("2.0")
+        with patch('builtins.input', side_effect=AssertionError("prompted")) as prompt:
+            self.assertEqual(self.delete("1.0", assume_yes=True), 0)
+        prompt.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(self.tool_dir, "1.0")))
+        self.assertFalse(os.path.lexists(os.path.join(self.module_dir, "1.0")))
+
+    def test_yes_keeps_every_other_check(self):
+        self.install("1.0")
+        self.install("2.0")
+        with open(os.path.join(self.tool_dir, "1.0", ".cadinstall.metadata"), "w") as handle:
+            handle.write("Installed by: someone-else\nInstall completed on: %s\n"
+                         % _format_metadata_time(datetime.now().astimezone()))
+        with self.assertRaises(SystemExit):
+            self.delete("1.0", assume_yes=True)
+        self.assertTrue(os.path.isdir(os.path.join(self.tool_dir, "1.0")))
+
+    def test_yes_in_pretend_mode_deletes_nothing(self):
+        self.install("1.0")
+        lib.my_globals.set_pretend(True)
+        self.assertEqual(self.delete("1.0", assume_yes=True), 0)
+        self.assertTrue(os.path.isdir(os.path.join(self.tool_dir, "1.0")))
+
     def test_refused_confirmation_deletes_nothing_anywhere(self):
         self.install("1.0")
         self.install("2.0")

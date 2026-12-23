@@ -258,7 +258,8 @@ def check_dest(dest, host=None):
     if exists:
         location = "on %s : %s" % (host, dest) if host else ": %s" % dest
         if lib.my_globals.get_force():
-            logger.warning("Destination directory already exists %s (--force specified, installing over it)" % location)
+            logger.warning("Destination directory already exists %s (--force specified, replacing it: "
+                           "anything not in the source will be removed)" % location)
             exists = 0
         else:
             logger.error("Destination directory already exists %s" % location)
