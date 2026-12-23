@@ -24,6 +24,7 @@ from lib.post_exec import (
     execute_post_exec,
     lexical_release_path,
     load_allowed_commands,
+    resolve_targets,
     validate_post_exec,
 )
 
@@ -452,6 +453,64 @@ sudo /usr/bin/chmod 0444 ./libexec/ip-release-upload-extractor.sif
             universal_newlines=True,
         )
         self.assertNotEqual(escaped.returncode, 0)
+
+    def _remote_check(self, relpath, kind='chmod'):
+        return subprocess.run(
+            ['/usr/bin/python3', '-c', _REMOTE_CHECK, self.src, relpath, kind, '0'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+
+    def _make_dot_files(self):
+        dot_sudo = os.path.join(self.bin_dir, '.sudo')
+        open(dot_sudo, 'w').close()
+        open(os.path.join(self.src, '.cadinstall.metadata'), 'w').close()
+        return dot_sudo
+
+    def test_dot_files_inside_the_release(self):
+        dot_sudo = self._make_dot_files()
+        plan = self._validate(
+            "sudo /usr/bin/chown cadtools:vendor_tools ./bin/.sudo\n"
+            "sudo /usr/bin/chmod 4755 ./bin/.sudo\n"
+        )
+        self.assertEqual([c.relpath for c in plan.commands], ['./bin/.sudo', './bin/.sudo'])
+        self.assertEqual(contained_target(self.src, './bin/.sudo'), os.path.realpath(dot_sudo))
+
+        checked = self._remote_check('./bin/.sudo')
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(checked.stdout.strip(), './bin/.sudo')
+        self.assertEqual(lexical_release_path('/tools_vendor/FOSS/cadinstall/5.1', './bin/.sudo'),
+                         '/tools_vendor/FOSS/cadinstall/5.1/bin/.sudo')
+
+    def test_globs_still_skip_dot_files(self):
+        self._make_dot_files()
+        self._validate("sudo /usr/bin/chmod 755 ./bin/*\n")
+        targets = resolve_targets(self.src, './bin/*', 'chmod', False)
+        self.assertEqual(targets, [os.path.realpath(self.helper)])
+        checked = self._remote_check('./bin/*')
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn('.sudo', checked.stdout)
+
+    def test_dot_forms_that_stay_refused(self):
+        self._make_dot_files()
+        for relpath in ('./.', './..', './bin/.', './bin/..', './.*', './bin/.s?do',
+                        './.cadinstall.metadata', './.cadinstall.post-exec.sh'):
+            with self.subTest(relpath=relpath):
+                with self.assertRaises(PostExecError):
+                    self._validate("sudo /usr/bin/chmod 644 %s\n" % relpath)
+                self.assertEqual(self._remote_check(relpath).returncode, 2)
+        with self.assertRaises(PostExecError) as caught:
+            self._validate("sudo /usr/bin/chown cadtools ./.cadinstall.metadata\n")
+        self.assertIn('cadinstall manages', str(caught.exception))
+
+    def test_repository_hook_sets_up_the_helper(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        plan = validate_post_exec(repo)
+        self.assertEqual([c.display for c in plan.commands], [
+            'sudo /usr/bin/chown cadtools:vendor_tools ./bin/.sudo',
+            'sudo /usr/bin/chmod 4755 ./bin/.sudo',
+        ])
 
     def test_trusted_binary_rejects_a_file_in_the_tree(self):
         with self.assertRaises(PostExecError):
