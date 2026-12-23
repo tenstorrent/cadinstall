@@ -362,7 +362,8 @@ def main():
                 # metadata file still exists so the delete subcommand can act on
                 # it. The completion time is added once the install finishes.
                 install_started_on = datetime.now().astimezone()
-                if write_metadata(final_dest, dest_host, install_started_on, comment=comment) != 0:
+                if write_metadata(final_dest, dest_host, install_started_on, comment=comment,
+                                  group=group) != 0:
                     logger.error("Could not write the initial metadata file to %s on %s. "
                                  "Aborting before copying anything." % (final_dest, dest_host))
                     log_tmpdir_requirements()
@@ -389,7 +390,8 @@ def main():
 
                 # Install module files unless --skip-modules was specified
                 if not (hasattr(args, 'skip_modules') and args.skip_modules):
-                    module_status = install_module_files(vendor, tool, version, dest_host)
+                    module_status = install_module_files(vendor, tool, version, dest_host,
+                                                         group=group)
                     if module_status != 0:
                         logger.error("Module file installation failed for %s. Use --skip-modules to bypass." % site)
                         sys.exit(1)
