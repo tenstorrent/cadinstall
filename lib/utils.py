@@ -269,8 +269,13 @@ def check_dest(dest, host=None):
 
 def check_same_host(dest_host):
     """
-    Check if dest_host is the same as the current host.
-    Returns 0 if same host, 1 if different host.
+    Check if commands for dest_host can run on this host without ssh.
+    Returns 0 if they can, 1 if they have to go through ssh.
+
+    On dest_host itself a caller of the setuid helper still needs ssh. The
+    helper changes the user to cadtools but keeps the caller's groups, so
+    "chown cadtools:<group>" is refused when the caller is not in <group>.
+    ssh logs in as cadtools with its own groups.
     """
     import socket
     current_host = socket.getfqdn()
@@ -282,6 +287,9 @@ def check_same_host(dest_host):
     if current_host_normalized == dest_host_normalized:
         if lib.my_globals.get_vv():
             logger.info("Current host %s is the same as target host %s" % (current_host, dest_host))
+        if (get_execution_mode() == 'setuid'
+                and pwd.getpwuid(os.getuid()).pw_name != lib.tool_defs.cadtools_user):
+            return 1
         return 0
     else:
         if lib.my_globals.get_vv():
